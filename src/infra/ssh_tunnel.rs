@@ -1,0 +1,167 @@
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+
+#[derive(Clone)]
+pub struct SshTunnelConfig {
+    pub ssh_host: String,
+    pub ssh_port: u16,
+    pub ssh_username: String,
+    pub ssh_password: String,
+    pub ssh_key_file: String,
+    pub remote_host: String,
+    pub remote_port: u16,
+}
+
+struct ActiveTunnel {
+    local_port: u16,
+    child: Child,
+    _key_path: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+pub struct SshTunnelManager {
+    tunnels: Arc<Mutex<HashMap<String, ActiveTunnel>>>,
+}
+
+impl SshTunnelManager {
+    pub fn new() -> Self {
+        Self {
+            tunnels: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub async fn get_or_open_tunnel(
+        &self,
+        conn_id: &str,
+        cfg: &SshTunnelConfig,
+    ) -> Result<u16, String> {
+        let mut map = self.tunnels.lock().await;
+        if let Some(existing) = map.get_mut(conn_id) {
+            let alive = matches!(existing.child.try_wait(), Ok(None))
+                && TcpStream::connect(("127.0.0.1", existing.local_port))
+                    .await
+                    .is_ok();
+            if alive {
+                return Ok(existing.local_port);
+            }
+            let _ = existing.child.kill().await;
+            map.remove(conn_id);
+        }
+
+        let local_port = allocate_local_port()?;
+        let mut key_path_opt = None;
+
+        let forward_spec = format!(
+            "127.0.0.1:{local_port}:{}:{}",
+            cfg.remote_host.trim(),
+            cfg.remote_port
+        );
+        let target = format!("{}@{}", cfg.ssh_username.trim(), cfg.ssh_host.trim());
+        let port_str = cfg.ssh_port.to_string();
+
+        let mut args = vec![
+            "-N".to_string(),
+            "-o".to_string(),
+            "StrictHostKeyChecking=no".to_string(),
+            "-o".to_string(),
+            "UserKnownHostsFile=/dev/null".to_string(),
+            "-o".to_string(),
+            "ExitOnForwardFailure=yes".to_string(),
+            "-o".to_string(),
+            "ServerAliveInterval=30".to_string(),
+            "-o".to_string(),
+            "ConnectTimeout=8".to_string(),
+            "-p".to_string(),
+            port_str,
+            "-L".to_string(),
+            forward_spec,
+        ];
+
+        let child = if !cfg.ssh_key_file.trim().is_empty() {
+            let key_path = std::env::temp_dir().join(format!("darkosync_ssh_{conn_id}.pem"));
+            let content = if cfg.ssh_key_file.ends_with('\n') {
+                cfg.ssh_key_file.clone()
+            } else {
+                format!("{}\n", cfg.ssh_key_file)
+            };
+            tokio::fs::write(&key_path, content)
+                .await
+                .map_err(|e| format!("Gagal menulis SSH key file: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+            }
+            args.push("-i".to_string());
+            args.push(key_path.to_string_lossy().to_string());
+            args.push("-o".to_string());
+            args.push("BatchMode=yes".to_string());
+            args.push(target);
+            key_path_opt = Some(key_path);
+
+            Command::new("ssh")
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Gagal menjalankan ssh: {e}"))?
+        } else {
+            args.push(target);
+            Command::new("sshpass")
+                .arg("-p")
+                .arg(&cfg.ssh_password)
+                .arg("ssh")
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Gagal menjalankan sshpass/ssh: {e}"))?
+        };
+
+        let mut active = ActiveTunnel {
+            local_port,
+            child,
+            _key_path: key_path_opt,
+        };
+
+        // Wait up to 6 seconds for local forward port to become ready
+        for _ in 0..30 {
+            if let Ok(Some(status)) = active.child.try_wait() {
+                return Err(format!("SSH tunnel keluar dengan status {status}"));
+            }
+            if TcpStream::connect(("127.0.0.1", local_port)).await.is_ok() {
+                if conn_id != "test-temp" {
+                    map.insert(conn_id.to_string(), active);
+                } else {
+                    // For temporary test connections, keep it in map under test-temp so next call reuses/cleans it
+                    map.insert(conn_id.to_string(), active);
+                }
+                return Ok(local_port);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let _ = active.child.kill().await;
+        Err("SSH tunnel timeout menunggu port lokal terbuka.".to_string())
+    }
+}
+
+fn allocate_local_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Gagal alokasi port lokal SSH: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Gagal membaca port lokal: {e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}

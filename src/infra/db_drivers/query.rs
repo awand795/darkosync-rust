@@ -1,0 +1,455 @@
+﻿use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use regex::Regex;
+use rust_decimal::Decimal;
+use serde_json::{json, Map, Value};
+use sqlx::mysql::MySqlRow;
+use sqlx::postgres::PgRow;
+use sqlx::{Column, Row, TypeInfo, ValueRef};
+use std::collections::HashMap;
+use tiberius::ColumnData;
+use uuid::Uuid;
+use super::{clickhouse::*, spec::*};
+use crate::infra::ssh_tunnel::SshTunnelManager;
+
+pub async fn execute_query_rows(
+    spec: &TargetConnSpec,
+    ssh_mgr: &SshTunnelManager,
+    sql: &str,
+) -> Result<(Vec<String>, Vec<Map<String, Value>>), String> {
+    let trimmed = sql.trim();
+    match normalized_driver(&spec.db_type).as_str() {
+        "postgresql" => {
+            let pool = connect_pg(spec, ssh_mgr).await?;
+            let rows = sqlx::query(trimmed)
+                .fetch_all(&pool)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            Ok(decode_pg_rows(&rows))
+        }
+        "mysql" | "mariadb" => {
+            let pool = connect_mysql(spec, ssh_mgr).await?;
+            let rows = sqlx::query(trimmed)
+                .fetch_all(&pool)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            Ok(decode_mysql_rows(&rows))
+        }
+        "clickhouse" => {
+            let val = clickhouse_query_json(spec, ssh_mgr, trimmed).await?;
+            let mut cols = Vec::new();
+            if let Some(meta) = val["meta"].as_array() {
+                for m in meta {
+                    if let Some(n) = m["name"].as_str() {
+                        cols.push(n.to_string());
+                    }
+                }
+            }
+            let mut out_rows = Vec::new();
+            if let Some(arr) = val["data"].as_array() {
+                for r in arr {
+                    if let Some(obj) = r.as_object() {
+                        if cols.is_empty() {
+                            cols = obj.keys().cloned().collect();
+                        }
+                        out_rows.push(obj.clone());
+                    }
+                }
+            }
+            Ok((cols, out_rows))
+        }
+        "sqlserver" => {
+            let mut client = connect_mssql(spec, ssh_mgr).await?;
+            let stream = client.query(trimmed, &[]).await.map_err(|e| format!("{e}"))?;
+            let rows = stream.into_first_result().await.map_err(|e| format!("{e}"))?;
+            Ok(decode_mssql_rows(&rows))
+        }
+        other => Err(format!("Driver '{other}' tidak dikenali.")),
+    }
+}
+
+pub async fn execute_statement(
+    spec: &TargetConnSpec,
+    ssh_mgr: &SshTunnelManager,
+    sql: &str,
+) -> Result<u64, String> {
+    let trimmed = sql.trim();
+    match normalized_driver(&spec.db_type).as_str() {
+        "postgresql" => {
+            let pool = connect_pg(spec, ssh_mgr).await?;
+            let res = sqlx::query(trimmed)
+                .execute(&pool)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            Ok(res.rows_affected())
+        }
+        "mysql" | "mariadb" => {
+            let pool = connect_mysql(spec, ssh_mgr).await?;
+            let res = sqlx::query(trimmed)
+                .execute(&pool)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            Ok(res.rows_affected())
+        }
+        "clickhouse" => {
+            let _ = clickhouse_execute_raw(spec, ssh_mgr, trimmed).await?;
+            Ok(1)
+        }
+        "sqlserver" => {
+            let mut client = connect_mssql(spec, ssh_mgr).await?;
+            let res = client.execute(trimmed, &[]).await.map_err(|e| format!("{e}"))?;
+            Ok(res.total())
+        }
+        other => Err(format!("Driver '{other}' tidak dikenali.")),
+    }
+}
+
+/// Replaces `:param_name` (skipping PostgreSQL `::type` casts and `'quoted'` strings) safely across all 5 drivers.
+pub async fn execute_named_sql(
+    spec: &TargetConnSpec,
+    ssh_mgr: &SshTunnelManager,
+    sql: &str,
+    params: &HashMap<String, Value>,
+    is_mutation: bool,
+) -> Result<NamedExecResult, String> {
+    let (rendered_sql, bound_values) = bind_named_parameters(sql, params, &normalized_driver(&spec.db_type));
+    match normalized_driver(&spec.db_type).as_str() {
+        "postgresql" => {
+            let pool = connect_pg(spec, ssh_mgr).await?;
+            if is_mutation && !rendered_sql.to_ascii_uppercase().contains("RETURNING") {
+                let mut q = sqlx::query(&rendered_sql);
+                for v in &bound_values {
+                    q = bind_pg_val(q, v);
+                }
+                let res = q.execute(&pool).await.map_err(|e| format!("{e}"))?;
+                Ok(NamedExecResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    rows_affected: res.rows_affected(),
+                    has_result_set: false,
+                })
+            } else {
+                let mut q = sqlx::query(&rendered_sql);
+                for v in &bound_values {
+                    q = bind_pg_val(q, v);
+                }
+                let rows = q.fetch_all(&pool).await.map_err(|e| format!("{e}"))?;
+                let (cols, decoded) = decode_pg_rows(&rows);
+                Ok(NamedExecResult {
+                                        rows_affected: decoded.len() as u64,
+                    rows: decoded,
+                    has_result_set: true,
+                })
+            }
+        }
+        "mysql" | "mariadb" => {
+            let pool = connect_mysql(spec, ssh_mgr).await?;
+            if is_mutation {
+                let mut q = sqlx::query(&rendered_sql);
+                for v in &bound_values {
+                    q = bind_mysql_val(q, v);
+                }
+                let res = q.execute(&pool).await.map_err(|e| format!("{e}"))?;
+                Ok(NamedExecResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    rows_affected: res.rows_affected(),
+                    has_result_set: false,
+                })
+            } else {
+                let mut q = sqlx::query(&rendered_sql);
+                for v in &bound_values {
+                    q = bind_mysql_val(q, v);
+                }
+                let rows = q.fetch_all(&pool).await.map_err(|e| format!("{e}"))?;
+                let (cols, decoded) = decode_mysql_rows(&rows);
+                Ok(NamedExecResult {
+                                        rows_affected: decoded.len() as u64,
+                    rows: decoded,
+                    has_result_set: true,
+                })
+            }
+        }
+        _ => {
+            // ClickHouse & SQL Server fallback: inline safe escaped literals
+            let inlined = inline_named_literals(sql, params);
+            if is_mutation {
+                let aff = execute_statement(spec, ssh_mgr, &inlined).await?;
+                Ok(NamedExecResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    rows_affected: aff,
+                    has_result_set: false,
+                })
+            } else {
+                let (cols, decoded) = execute_query_rows(spec, ssh_mgr, &inlined).await?;
+                Ok(NamedExecResult {
+                                        rows_affected: decoded.len() as u64,
+                    rows: decoded,
+                    has_result_set: true,
+                })
+            }
+        }
+    }
+}
+
+fn bind_named_parameters(sql: &str, params: &HashMap<String, Value>, driver: &str) -> (String, Vec<Value>) {
+    let re = Regex::new(r"(?s)'[^']*'|::[a-zA-Z_][a-zA-Z0-9_]*|:([a-zA-Z_][a-zA-Z0-9_]*)").unwrap();
+    let mut bound = Vec::new();
+    let mut param_indices: HashMap<String, usize> = HashMap::new();
+    let mut out = String::with_capacity(sql.len());
+    let mut last_end = 0;
+
+    for caps in re.captures_iter(sql) {
+        let m = caps.get(0).unwrap();
+        out.push_str(&sql[last_end..m.start()]);
+        if let Some(name_m) = caps.get(1) {
+            let name = name_m.as_str();
+            let val = params.get(name).cloned().unwrap_or(Value::Null);
+            if driver == "postgresql" {
+                let idx = if let Some(&existing) = param_indices.get(name) {
+                    existing
+                } else {
+                    bound.push(val);
+                    let new_idx = bound.len();
+                    param_indices.insert(name.to_string(), new_idx);
+                    new_idx
+                };
+                out.push_str(&format!("${idx}"));
+            } else {
+                bound.push(val);
+                out.push('?');
+            }
+        } else {
+            out.push_str(m.as_str());
+        }
+        last_end = m.end();
+    }
+    out.push_str(&sql[last_end..]);
+    (out, bound)
+}
+
+pub fn inline_named_literals(sql: &str, params: &HashMap<String, Value>) -> String {
+    let re = Regex::new(r"(?s)'[^']*'|::[a-zA-Z_][a-zA-Z0-9_]*|:([a-zA-Z_][a-zA-Z0-9_]*)").unwrap();
+    let mut out = String::with_capacity(sql.len());
+    let mut last_end = 0;
+    for caps in re.captures_iter(sql) {
+        let m = caps.get(0).unwrap();
+        out.push_str(&sql[last_end..m.start()]);
+        if let Some(name_m) = caps.get(1) {
+            let val = params.get(name_m.as_str()).cloned().unwrap_or(Value::Null);
+            out.push_str(&value_to_sql_literal(&val));
+        } else {
+            out.push_str(m.as_str());
+        }
+        last_end = m.end();
+    }
+    out.push_str(&sql[last_end..]);
+    out
+}
+
+pub fn value_to_sql_literal(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".to_string(),
+        Value::Bool(b) => if *b { "TRUE".to_string() } else { "FALSE".to_string() },
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+        other => format!("'{}'", other.to_string().replace('\'', "''")),
+    }
+}
+
+fn bind_pg_val<'q>(
+    q: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    v: &'q Value,
+) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    match v {
+        Value::Null => q.bind(Option::<String>::None),
+        Value::Bool(b) => q.bind(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                q.bind(i)
+            } else if let Some(f) = n.as_f64() {
+                q.bind(f)
+            } else {
+                q.bind(n.to_string())
+            }
+        }
+        Value::String(s) => q.bind(s.as_str()),
+        other => q.bind(other.to_string()),
+    }
+}
+
+fn bind_mysql_val<'q>(
+    q: sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>,
+    v: &'q Value,
+) -> sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments> {
+    match v {
+        Value::Null => q.bind(Option::<String>::None),
+        Value::Bool(b) => q.bind(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                q.bind(i)
+            } else if let Some(f) = n.as_f64() {
+                q.bind(f)
+            } else {
+                q.bind(n.to_string())
+            }
+        }
+        Value::String(s) => q.bind(s.as_str()),
+        other => q.bind(other.to_string()),
+    }
+}
+
+fn decode_pg_rows(rows: &[PgRow]) -> (Vec<String>, Vec<Map<String, Value>>) {
+    let cols: Vec<String> = rows
+        .first()
+        .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
+        .unwrap_or_default();
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let mut map = Map::new();
+        for (i, c) in r.columns().iter().enumerate() {
+            let val = match r.try_get_raw(i) {
+                Ok(raw) if raw.is_null() => Value::Null,
+                _ => {
+                    let tname = c.type_info().name().to_ascii_uppercase();
+                    match tname.as_str() {
+                        "BOOL" => r.try_get::<bool, _>(i).map(Value::Bool).unwrap_or(Value::Null),
+                        "INT2" => r.try_get::<i16, _>(i).map(|v| json!(v)).unwrap_or(Value::Null),
+                        "INT4" | "OID" => r.try_get::<i32, _>(i).map(|v| json!(v)).unwrap_or(Value::Null),
+                        "INT8" => r.try_get::<i64, _>(i).map(|v| json!(v)).unwrap_or(Value::Null),
+                        "FLOAT4" => r.try_get::<f32, _>(i).map(|v| json!(v)).unwrap_or(Value::Null),
+                        "FLOAT8" => r.try_get::<f64, _>(i).map(|v| json!(v)).unwrap_or(Value::Null),
+                        "NUMERIC" => r
+                            .try_get::<Decimal, _>(i)
+                            .map(|d| json!(d.to_string().parse::<f64>().unwrap_or(0.0)))
+                            .unwrap_or_else(|_| {
+                                r.try_get::<String, _>(i).map(Value::String).unwrap_or(Value::Null)
+                            }),
+                        "UUID" => r
+                            .try_get::<Uuid, _>(i)
+                            .map(|u| Value::String(u.to_string()))
+                            .unwrap_or(Value::Null),
+                        "DATE" => r
+                            .try_get::<NaiveDate, _>(i)
+                            .map(|d| Value::String(d.format("%Y-%m-%d").to_string()))
+                            .unwrap_or(Value::Null),
+                        "TIME" => r
+                            .try_get::<NaiveTime, _>(i)
+                            .map(|t| Value::String(t.format("%H:%M:%S").to_string()))
+                            .unwrap_or(Value::Null),
+                        "TIMESTAMP" => r
+                            .try_get::<NaiveDateTime, _>(i)
+                            .map(|dt| Value::String(dt.format("%Y-%m-%d %H:%M:%S").to_string()))
+                            .unwrap_or(Value::Null),
+                        "TIMESTAMPTZ" => r
+                            .try_get::<DateTime<Utc>, _>(i)
+                            .map(|dt| Value::String(dt.to_rfc3339()))
+                            .unwrap_or(Value::Null),
+                        "JSON" | "JSONB" => r.try_get::<Value, _>(i).unwrap_or(Value::Null),
+                        "BYTEA" => r
+                            .try_get::<Vec<u8>, _>(i)
+                            .map(|b| Value::String(format!("\\x{}", hex::encode(b))))
+                            .unwrap_or(Value::Null),
+                        _ => r
+                            .try_get::<String, _>(i)
+                            .map(Value::String)
+                            .or_else(|_| r.try_get::<i64, _>(i).map(|v| json!(v)))
+                            .or_else(|_| r.try_get::<f64, _>(i).map(|v| json!(v)))
+                            .or_else(|_| r.try_get::<bool, _>(i).map(Value::Bool))
+                            .unwrap_or(Value::Null),
+                    }
+                }
+            };
+            map.insert(c.name().to_string(), val);
+        }
+        out.push(map);
+    }
+    (cols, out)
+}
+
+fn decode_mysql_rows(rows: &[MySqlRow]) -> (Vec<String>, Vec<Map<String, Value>>) {
+    let cols: Vec<String> = rows
+        .first()
+        .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
+        .unwrap_or_default();
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let mut map = Map::new();
+        for (i, c) in r.columns().iter().enumerate() {
+            let val = match r.try_get_raw(i) {
+                Ok(raw) if raw.is_null() => Value::Null,
+                _ => {
+                    let tname = c.type_info().name().to_ascii_uppercase();
+                    match tname.as_str() {
+                        "BOOLEAN" | "TINYINT(1)" => r.try_get::<bool, _>(i).map(Value::Bool).unwrap_or(Value::Null),
+                        "TINYINT" | "SMALLINT" | "INT" | "MEDIUMINT" | "BIGINT" => {
+                            r.try_get::<i64, _>(i).map(|v| json!(v)).unwrap_or(Value::Null)
+                        }
+                        "FLOAT" | "DOUBLE" => r.try_get::<f64, _>(i).map(|v| json!(v)).unwrap_or(Value::Null),
+                        "DECIMAL" | "NUMERIC" => r
+                            .try_get::<Decimal, _>(i)
+                            .map(|d| json!(d.to_string().parse::<f64>().unwrap_or(0.0)))
+                            .unwrap_or(Value::Null),
+                        "DATE" => r
+                            .try_get::<NaiveDate, _>(i)
+                            .map(|d| Value::String(d.format("%Y-%m-%d").to_string()))
+                            .unwrap_or(Value::Null),
+                        "DATETIME" | "TIMESTAMP" => r
+                            .try_get::<NaiveDateTime, _>(i)
+                            .map(|dt| Value::String(dt.format("%Y-%m-%d %H:%M:%S").to_string()))
+                            .unwrap_or(Value::Null),
+                        _ => r
+                            .try_get::<String, _>(i)
+                            .map(Value::String)
+                            .or_else(|_| r.try_get::<i64, _>(i).map(|v| json!(v)))
+                            .or_else(|_| r.try_get::<f64, _>(i).map(|v| json!(v)))
+                            .unwrap_or(Value::Null),
+                    }
+                }
+            };
+            map.insert(c.name().to_string(), val);
+        }
+        out.push(map);
+    }
+    (cols, out)
+}
+
+fn decode_mssql_rows(rows: &[tiberius::Row]) -> (Vec<String>, Vec<Map<String, Value>>) {
+    let cols: Vec<String> = rows
+        .first()
+        .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
+        .unwrap_or_default();
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let mut map = Map::new();
+        for (i, c) in r.columns().iter().enumerate() {
+            let val = match r.try_get::<&str, _>(i) {
+                Ok(Some(s)) => Value::String(s.to_string()),
+                _ => match r.try_get::<i64, _>(i) {
+                    Ok(Some(n)) => json!(n),
+                    _ => match r.try_get::<i32, _>(i) {
+                        Ok(Some(n)) => json!(n),
+                        _ => match r.try_get::<f64, _>(i) {
+                            Ok(Some(f)) => json!(f),
+                            _ => match r.try_get::<bool, _>(i) {
+                                Ok(Some(b)) => Value::Bool(b),
+                                _ => {
+                                    // Fallback inspect ColumnData
+                                    let _ = ColumnData::I32(None);
+                                    Value::Null
+                                }
+                            },
+                        },
+                    },
+                },
+            };
+            map.insert(c.name().to_string(), val);
+        }
+        out.push(map);
+    }
+    (cols, out)
+}
+

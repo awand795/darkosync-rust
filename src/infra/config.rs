@@ -1,0 +1,115 @@
+use std::env;
+
+#[derive(Clone, Debug)]
+pub struct AppConfig {
+    pub port: u16,
+    pub database_url: String,
+    pub redis_url: String,
+    pub scheduling_enabled: bool,
+    pub jwt_secret: String,
+    pub debezium_base_url: String,
+    pub kafka_bootstrap_servers: String,
+    pub consolidation_db_url: Option<String>,
+    pub consolidation_db_user: Option<String>,
+    pub consolidation_db_password: Option<String>,
+    pub ginee_base_url: String,
+    pub public_backend_url: String,
+    pub smtp_host: Option<String>,
+    pub smtp_port: u16,
+    pub smtp_user: Option<String>,
+    pub smtp_pass: Option<String>,
+    pub smtp_from: Option<String>,
+    pub smtp_from_name: String,
+}
+
+impl AppConfig {
+    pub fn from_env() -> Self {
+        let port = env::var("PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(8081);
+
+        let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://postgres:rustlocal@127.0.0.1:5433/darkosync_rust".to_string()
+        });
+
+        let redis_url = env::var("REDIS_URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:6380".to_string());
+
+        let scheduling_enabled = env::var("APP_SCHEDULING_ENABLED")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        let jwt_secret = env::var("JWT_SECRET")
+            .unwrap_or_else(|_| "darkosync-jwt-secret-key-2026-default-32bytes".to_string());
+
+        let debezium_base_url = env::var("DEBEZIUM_BASE_URL")
+            .unwrap_or_else(|_| "http://debezium:8083".to_string());
+
+        let kafka_bootstrap_servers = env::var("KAFKA_BOOTSTRAP_SERVERS")
+            .unwrap_or_else(|_| "kafka:9092".to_string());
+
+        let consolidation_db_url = env::var("CONSOLIDATION_DB_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let consolidation_db_user = env::var("CONSOLIDATION_DB_USER")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let consolidation_db_password = env::var("CONSOLIDATION_DB_PASSWORD")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        let ginee_base_url = env::var("GINEE_BASE_URL")
+            .unwrap_or_else(|_| "https://api.ginee.com".to_string());
+
+        let public_backend_url = env::var("PUBLIC_BACKEND_URL")
+            .unwrap_or_else(|_| format!("http://localhost:{port}"));
+
+        let smtp_host = env::var("MAIL_HOST")
+            .or_else(|_| env::var("SMTP_HOST"))
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let smtp_port = env::var("MAIL_PORT")
+            .or_else(|_| env::var("SMTP_PORT"))
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(587);
+        let smtp_user = env::var("MAIL_USERNAME")
+            .or_else(|_| env::var("SMTP_USER"))
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let smtp_pass = env::var("MAIL_PASSWORD")
+            .or_else(|_| env::var("SMTP_PASS"))
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let smtp_from = env::var("MAIL_FROM_ADDRESS")
+            .or_else(|_| env::var("SMTP_FROM"))
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let smtp_from_name = env::var("MAIL_FROM_NAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Darkotech".to_string());
+
+        Self {
+            port,
+            database_url,
+            redis_url,
+            scheduling_enabled,
+            jwt_secret,
+            debezium_base_url,
+            kafka_bootstrap_servers,
+            consolidation_db_url,
+            consolidation_db_user,
+            consolidation_db_password,
+            ginee_base_url,
+            public_backend_url,
+            smtp_host,
+            smtp_port,
+            smtp_user,
+            smtp_pass,
+            smtp_from,
+            smtp_from_name,
+        }
+    }
+}

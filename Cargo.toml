@@ -1,0 +1,50 @@
+[package]
+name = "darkosync-rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = { version = "0.7", features = ["multipart"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "chrono", "uuid", "json", "rust_decimal"] }
+redis = { version = "0.27", features = ["tokio-comp"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dotenvy = "0.15"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
+rquickjs = { version = "0.8", features = ["array-buffer"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+urlencoding = "2.1"
+quick-xml = "0.37"
+base64 = "0.22"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+rand = "0.8"
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures-util = "0.3"
+jsonwebtoken = "9"
+bcrypt = "0.15"
+regex = "1"
+csv = "1"
+rust_xlsxwriter = "0.79"
+calamine = "0.39"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+cron = "0.12"
+tokio-stream = { version = "0.1", features = ["sync"] }
+sysinfo = "0.32"
+rust_decimal = "1"
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 16
+debug = false
+strip = "symbols"

@@ -1,0 +1,300 @@
+use axum::{
+    extract::{Path, Query, State},
+    response::sse::{Event, KeepAlive, Sse},
+    response::IntoResponse,
+    Json,
+};
+use futures_util::stream::Stream;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::Row;
+use std::collections::HashSet;
+use std::convert::Infallible;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+
+use super::deploy::{
+    clean_ident, deploy_single_source_pipeline, extract_query_tables, send_sse, source_base_name,
+};
+use crate::features::AppState;
+use crate::infra::db_drivers;
+
+pub(super) async fn delete_pipeline_group(
+    State(state): State<AppState>,
+    Path(deploy_id): Path<String>,
+) -> impl IntoResponse {
+    let base = state.config.debezium_base_url.trim_end_matches('/');
+
+    let meta = sqlx::query("SELECT * FROM data_warehouse_pipelines WHERE deploy_id = $1")
+        .bind(&deploy_id)
+        .fetch_optional(&state.pg)
+        .await
+        .ok()
+        .flatten();
+
+    if let Some(ref m) = meta {
+        let target_table: String = m.try_get::<Option<String>, _>("target_table").ok().flatten().unwrap_or_default();
+        let ch_db: String = m.try_get::<Option<String>, _>("target_database").ok().flatten().unwrap_or_else(|| "default".into());
+        let tgt_id: String = m.try_get::<Option<String>, _>("target_connection_id").ok().flatten().unwrap_or_default();
+        let src_id: String = m.try_get::<Option<String>, _>("source_connection_id").ok().flatten().unwrap_or_default();
+
+        if let Ok(tgt_spec) = db_drivers::load_conn_spec_by_id(&state.pg, &tgt_id).await {
+            if !target_table.is_empty() && db_drivers::normalized_driver(&tgt_spec.db_type) == "clickhouse" {
+                // Find & drop MVs mv_<target>_*
+                if let Ok(mv_res) = db_drivers::clickhouse_query_json(
+                    &tgt_spec,
+                    &state.ssh,
+                    &format!("SELECT name, dependencies_table FROM system.tables WHERE database = '{ch_db}' AND engine = 'MaterializedView'"),
+                ).await {
+                    if let Some(arr) = mv_res["data"].as_array() {
+                        for mv in arr {
+                            let mv_name = mv["name"].as_str().unwrap_or("");
+                            if mv_name.starts_with(&format!("mv_{target_table}_")) {
+                                let _ = db_drivers::clickhouse_execute_raw(&tgt_spec, &state.ssh, &format!("DROP VIEW IF EXISTS `{ch_db}`.`{mv_name}`")).await;
+                            }
+                        }
+                    }
+                }
+                let _ = db_drivers::clickhouse_execute_raw(&tgt_spec, &state.ssh, &format!("DROP VIEW IF EXISTS `{ch_db}`.`v_{target_table}`")).await;
+
+                // Only drop target table if no other deploy_id references it
+                let other_refs: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM data_warehouse_pipelines WHERE target_table = $1 AND deploy_id <> $2",
+                )
+                .bind(&target_table)
+                .bind(&deploy_id)
+                .fetch_one(&state.pg)
+                .await
+                .unwrap_or(0);
+                if other_refs == 0 {
+                    let _ = db_drivers::clickhouse_execute_raw(&tgt_spec, &state.ssh, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{target_table}`")).await;
+                }
+
+                // Cleanup unreferenced cdc_* landing tables
+                if let Ok(cdc_res) = db_drivers::clickhouse_query_json(
+                    &tgt_spec,
+                    &state.ssh,
+                    &format!("SELECT name, dependencies_table FROM system.tables WHERE database = '{ch_db}' AND name LIKE 'cdc_%'"),
+                ).await {
+                    if let Some(arr) = cdc_res["data"].as_array() {
+                        for tbl in arr {
+                            let tname = tbl["name"].as_str().unwrap_or("");
+                            let deps_empty = tbl["dependencies_table"].as_array().map(|d| d.is_empty()).unwrap_or(true);
+                            if deps_empty && tname.contains(&target_table) {
+                                let _ = db_drivers::clickhouse_execute_raw(&tgt_spec, &state.ssh, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{tname}`")).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Delete Debezium sink/source connectors ending with -{deploy_id}
+        if let Ok(resp) = state.http.get(format!("{base}/connectors")).send().await {
+            if let Ok(names) = resp.json::<Vec<String>>().await {
+                for n in names {
+                    if n.ends_with(&format!("-{deploy_id}")) {
+                        let _ = state.http.delete(format!("{base}/connectors/{n}")).send().await;
+                    }
+                }
+            }
+        }
+
+        let _ = sqlx::query("DELETE FROM data_warehouse_pipelines WHERE deploy_id = $1")
+            .bind(&deploy_id)
+            .execute(&state.pg)
+            .await;
+
+        // Shared source connector ref-counting & slot cleanup
+        if let Ok(src_spec) = db_drivers::load_conn_spec_by_id(&state.pg, &src_id).await {
+            let bname = source_base_name(&src_spec);
+            let remaining: Vec<String> = sqlx::query_scalar(
+                "SELECT query FROM data_warehouse_pipelines WHERE source_connection_id = $1 OR source_connection_ids LIKE $2",
+            )
+            .bind(&src_id)
+            .bind(format!("%{src_id}%"))
+            .fetch_all(&state.pg)
+            .await
+            .unwrap_or_default();
+
+            let shared_conn = format!("source-{bname}-shared");
+            if remaining.is_empty() {
+                let _ = state.http.delete(format!("{base}/connectors/{shared_conn}")).send().await;
+                let _ = db_drivers::execute_statement(
+                    &src_spec,
+                    &state.ssh,
+                    &format!("SELECT pg_drop_replication_slot('slot_{bname}_shared')"),
+                ).await;
+            } else {
+                let mut active_tbls = HashSet::new();
+                for q in remaining {
+                    active_tbls.extend(extract_query_tables(&q));
+                }
+                if !active_tbls.is_empty() {
+                    if let Ok(cfg_resp) = state.http.get(format!("{base}/connectors/{shared_conn}/config")).send().await {
+                        if let Ok(mut cfg) = cfg_resp.json::<Value>().await {
+                            let csv = active_tbls.into_iter().collect::<Vec<_>>().join(",");
+                            cfg["table.include.list"] = Value::String(csv);
+                            let _ = state.http.put(format!("{base}/connectors/{shared_conn}/config")).json(&cfg).send().await;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let _ = sqlx::query("DELETE FROM data_warehouse_pipelines WHERE deploy_id = $1").bind(&deploy_id).execute(&state.pg).await;
+    }
+
+    Json(json!({ "status": "deleted" }))
+}
+
+pub(super) async fn resync_pipeline(
+    State(state): State<AppState>,
+    Path(deploy_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+    tokio::spawn(async move {
+        let mode = body.as_ref().and_then(|b| b.0["mode"].as_str()).unwrap_or("full");
+        let is_full = mode.eq_ignore_ascii_case("full");
+        send_sse(&tx, format!("Memulai Resync Pipeline (Deploy ID: {deploy_id}, Mode: {mode})..."));
+        if let Ok(Some(r)) = sqlx::query("SELECT * FROM data_warehouse_pipelines WHERE deploy_id = $1").bind(&deploy_id).fetch_optional(&state.pg).await {
+            let query: String = r.try_get::<Option<String>, _>("query").ok().flatten().unwrap_or_default();
+            let target_table: String = r.try_get::<Option<String>, _>("target_table").ok().flatten().unwrap_or_default();
+            let ch_db: String = r.try_get::<Option<String>, _>("target_database").ok().flatten().unwrap_or_else(|| "default".into());
+            let src_id: String = r.try_get::<Option<String>, _>("source_connection_id").ok().flatten().unwrap_or_default();
+            let tgt_id: String = r.try_get::<Option<String>, _>("target_connection_id").ok().flatten().unwrap_or_default();
+            if let (Ok(src), Ok(tgt)) = (
+                db_drivers::load_conn_spec_by_id(&state.pg, &src_id).await,
+                db_drivers::load_conn_spec_by_id(&state.pg, &tgt_id).await,
+            ) {
+                if is_full && db_drivers::normalized_driver(&tgt.db_type) == "clickhouse" && !target_table.is_empty() {
+                    send_sse(&tx, format!("🧹 Full clean ClickHouse objects for `{ch_db}`.`{target_table}`..."));
+                    let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &format!("DROP VIEW IF EXISTS `{ch_db}`.`v_{target_table}`")).await;
+                    let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{target_table}`")).await;
+                }
+                let _ = deploy_single_source_pipeline(&state, &src, &tgt, &query, &target_table, &ch_db, &deploy_id, &src_id, &tx).await;
+            }
+        } else {
+            send_sse(&tx, "ERROR: Pipeline metadata not found");
+        }
+    });
+    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default())
+}
+
+pub(super) async fn backfill_cdc_pipeline(
+    State(state): State<AppState>,
+    Path(deploy_id): Path<String>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
+    tokio::spawn(async move {
+        let Some(r) = sqlx::query("SELECT * FROM data_warehouse_pipelines WHERE deploy_id = $1")
+            .bind(&deploy_id)
+            .fetch_optional(&state.pg)
+            .await
+            .ok()
+            .flatten()
+        else {
+            send_sse(&tx, "ERROR: Pipeline metadata not found");
+            return;
+        };
+        let query: String = r.try_get::<Option<String>, _>("query").ok().flatten().unwrap_or_default();
+        let target_table: String = r.try_get::<Option<String>, _>("target_table").ok().flatten().unwrap_or_default();
+        let ch_db: String = r.try_get::<Option<String>, _>("target_database").ok().flatten().unwrap_or_else(|| "default".into());
+        let src_id: String = r.try_get::<Option<String>, _>("source_connection_id").ok().flatten().unwrap_or_default();
+        let tgt_id: String = r.try_get::<Option<String>, _>("target_connection_id").ok().flatten().unwrap_or_default();
+
+        if let (Ok(src), Ok(tgt)) = (
+            db_drivers::load_conn_spec_by_id(&state.pg, &src_id).await,
+            db_drivers::load_conn_spec_by_id(&state.pg, &tgt_id).await,
+        ) {
+            send_sse(&tx, format!("Starting direct PostgreSQL -> ClickHouse backfill for `{target_table}`..."));
+            let tables = extract_query_tables(&query);
+            for tbl in tables {
+                let (schema, raw_t) = tbl.split_once('.').unwrap_or(("public", &tbl));
+                let pg_fn = format!(
+                    "postgresql('{}:{}', '{}', '{}', '{}', '{}', '{}')",
+                    src.host, src.port, src.database, raw_t, src.username, src.password, schema
+                );
+                let sql = format!("INSERT INTO `{ch_db}`.`{target_table}` SELECT *, 1 AS version, 0 AS is_deleted FROM {pg_fn}");
+                match db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &sql).await {
+                    Ok(_) => send_sse(&tx, format!("Backfilled table `{schema}.{raw_t}` OK.")),
+                    Err(e) => send_sse(&tx, format!("Note on `{schema}.{raw_t}`: {e}")),
+                }
+            }
+            let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &format!("OPTIMIZE TABLE `{ch_db}`.`{target_table}` FINAL")).await;
+        }
+        send_sse(&tx, "DONE");
+    });
+    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default())
+}
+
+pub(super) async fn update_pipeline_query(
+    State(state): State<AppState>,
+    Path(deploy_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
+    tokio::spawn(async move {
+        let new_q = body["query"].as_str().unwrap_or("");
+        send_sse(&tx, format!("Updating query & ClickHouse schema for pipeline {deploy_id}..."));
+        let _ = sqlx::query("UPDATE data_warehouse_pipelines SET query=$2 WHERE deploy_id=$1")
+            .bind(&deploy_id)
+            .bind(new_q)
+            .execute(&state.pg)
+            .await;
+        if let Ok(Some(r)) = sqlx::query("SELECT * FROM data_warehouse_pipelines WHERE deploy_id = $1").bind(&deploy_id).fetch_optional(&state.pg).await {
+            let target_table: String = r.try_get::<Option<String>, _>("target_table").ok().flatten().unwrap_or_default();
+            let ch_db: String = r.try_get::<Option<String>, _>("target_database").ok().flatten().unwrap_or_else(|| "default".into());
+            let src_id: String = r.try_get::<Option<String>, _>("source_connection_id").ok().flatten().unwrap_or_default();
+            let tgt_id: String = r.try_get::<Option<String>, _>("target_connection_id").ok().flatten().unwrap_or_default();
+            if let (Ok(src), Ok(tgt)) = (
+                db_drivers::load_conn_spec_by_id(&state.pg, &src_id).await,
+                db_drivers::load_conn_spec_by_id(&state.pg, &tgt_id).await,
+            ) {
+                let _ = deploy_single_source_pipeline(&state, &src, &tgt, new_q, &target_table, &ch_db, &deploy_id, &src_id, &tx).await;
+            }
+        }
+        send_sse(&tx, "Query updated and saved.");
+    });
+    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RenameQuery {
+    new_name: String,
+}
+
+pub(super) async fn rename_pipeline(
+    State(state): State<AppState>,
+    Path(deploy_id): Path<String>,
+    Query(q): Query<RenameQuery>,
+) -> impl IntoResponse {
+    let new_clean = clean_ident(q.new_name.trim());
+    if let Ok(Some(r)) = sqlx::query("SELECT target_table, target_database, target_connection_id FROM data_warehouse_pipelines WHERE deploy_id = $1")
+        .bind(&deploy_id)
+        .fetch_optional(&state.pg)
+        .await
+    {
+        let old_tbl: String = r.try_get::<Option<String>, _>("target_table").ok().flatten().unwrap_or_default();
+        let ch_db: String = r.try_get::<Option<String>, _>("target_database").ok().flatten().unwrap_or_else(|| "default".into());
+        let tgt_id: String = r.try_get::<Option<String>, _>("target_connection_id").ok().flatten().unwrap_or_default();
+        if !old_tbl.is_empty() && old_tbl != new_clean {
+            if let Ok(tgt) = db_drivers::load_conn_spec_by_id(&state.pg, &tgt_id).await {
+                if db_drivers::normalized_driver(&tgt.db_type) == "clickhouse" {
+                    let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &format!("RENAME TABLE `{ch_db}`.`{old_tbl}` TO `{ch_db}`.`{new_clean}`")).await;
+                    let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &format!("DROP VIEW IF EXISTS `{ch_db}`.`v_{old_tbl}`")).await;
+                    let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &format!("CREATE OR REPLACE VIEW `{ch_db}`.`v_{new_clean}` AS SELECT * FROM `{ch_db}`.`{new_clean}` FINAL WHERE is_deleted = 0")).await;
+                }
+            }
+        }
+    }
+
+    let _ = sqlx::query("UPDATE data_warehouse_pipelines SET target_table=$2 WHERE deploy_id=$1")
+        .bind(&deploy_id)
+        .bind(&new_clean)
+        .execute(&state.pg)
+        .await;
+    Json(json!({ "status": "success", "newName": new_clean }))
+}

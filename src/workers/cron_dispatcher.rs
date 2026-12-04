@@ -1,0 +1,209 @@
+use chrono::Utc;
+use cron::Schedule as CronSchedule;
+use serde_json::Value;
+use sqlx::Row;
+use std::str::FromStr;
+
+use crate::features::api_builder::execute_endpoint_push_by_id;
+use crate::features::core::{collect_system_metrics, send_notification_to_channels};
+use crate::features::dwh::{evaluate_wal_schedule, run_clickhouse_optimize};
+use crate::features::schedulers::{execute_api_scheduler_and_save, execute_compare_job};
+use crate::features::telegram::run_telegram_schedule_now;
+use crate::features::AppState;
+use crate::infra::s3_service::S3Service;
+
+pub(super) async fn debezium_auto_heal_loop(state: AppState) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let base = state.config.debezium_base_url.trim_end_matches('/');
+        let Ok(resp) = state.http.get(format!("{base}/connectors")).send().await else {
+            continue;
+        };
+        let Ok(names) = resp.json::<Vec<String>>().await else {
+            continue;
+        };
+        for name in names {
+            if let Ok(st_resp) = state.http.get(format!("{base}/connectors/{name}/status")).send().await {
+                if let Ok(st_val) = st_resp.json::<Value>().await {
+                    let c_failed = st_val["connector"]["state"].as_str() == Some("FAILED");
+                    let t_failed = st_val["tasks"]
+                        .as_array()
+                        .map(|arr| arr.iter().any(|t| t["state"].as_str() == Some("FAILED")))
+                        .unwrap_or(false);
+                    if c_failed || t_failed {
+                        let _ = state
+                            .http
+                            .post(format!("{base}/connectors/{name}/restart?includeTasks=true&onlyFailed=true"))
+                            .send()
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn expand_cron_preset(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "EVERY_1M" => "0 * * * * *".into(),
+        "EVERY_5M" => "0 */5 * * * *".into(),
+        "EVERY_15M" => "0 */15 * * * *".into(),
+        "EVERY_30M" => "0 */30 * * * *".into(),
+        "EVERY_1H" => "0 0 * * * *".into(),
+        "EVERY_1D" => "0 0 0 * * *".into(),
+        _ => {
+            let t = raw.trim();
+            if t.split_whitespace().count() == 5 {
+                format!("0 {t}")
+            } else {
+                t.to_string()
+            }
+        }
+    }
+}
+
+fn cron_matches_minute(expr_csv: &str, now_wib: chrono::DateTime<chrono::FixedOffset>) -> bool {
+    let win_start = now_wib - chrono::Duration::seconds(59);
+    for raw in expr_csv.split(|c: char| c == ',' || c == ';' || c == '\n') {
+        let expanded = expand_cron_preset(raw);
+        let norm7 = if expanded.split_whitespace().count() == 6 {
+            format!("{expanded} *")
+        } else {
+            expanded
+        };
+        if let Ok(sched) = CronSchedule::from_str(&norm7) {
+            if let Some(next) = sched.after(&win_start).next() {
+                if next <= now_wib {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(super) async fn cron_dispatcher_loop(state: AppState) {
+    let mut last_tick_minute = String::new();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        let now_wib = Utc::now().with_timezone(&S3Service::jakarta_offset());
+        let minute_key = now_wib.format("%Y-%m-%d %H:%M").to_string();
+        if minute_key == last_tick_minute {
+            continue;
+        }
+        last_tick_minute = minute_key;
+
+        // 1. API Endpoints Cron Push
+        if let Ok(rows) = sqlx::query("SELECT id, cron_expression FROM api_endpoints WHERE cron_enabled = TRUE AND cron_expression IS NOT NULL").fetch_all(&state.pg).await {
+            for r in rows {
+                let id: String = r.try_get("id").unwrap_or_default();
+                let expr: String = r.try_get("cron_expression").unwrap_or_default();
+                if cron_matches_minute(&expr, now_wib) {
+                    let st = state.clone();
+                    tokio::spawn(async move { execute_endpoint_push_by_id(&st, &id).await; });
+                }
+            }
+        }
+
+        // 2. API Schedulers
+        if let Ok(rows) = sqlx::query("SELECT id, cron_expression FROM api_scheduler_configs WHERE is_active = TRUE AND cron_expression IS NOT NULL").fetch_all(&state.pg).await {
+            for r in rows {
+                let id: String = r.try_get("id").unwrap_or_default();
+                let expr: String = r.try_get("cron_expression").unwrap_or_default();
+                if cron_matches_minute(&expr, now_wib) {
+                    let st = state.clone();
+                    tokio::spawn(async move { let _ = execute_api_scheduler_and_save(&st, &id).await; });
+                }
+            }
+        }
+
+        // 3. Compare Schedules
+        if let Ok(rows) = sqlx::query("SELECT id, cron_expression FROM schedules WHERE is_active = TRUE").fetch_all(&state.pg).await {
+            for r in rows {
+                let id: String = r.try_get("id").unwrap_or_default();
+                let expr: String = r.try_get("cron_expression").unwrap_or_default();
+                if cron_matches_minute(&expr, now_wib) {
+                    tokio::spawn(execute_compare_job(state.clone(), id));
+                }
+            }
+        }
+
+        // 4. Telegram Schedules
+        if let Ok(rows) = sqlx::query("SELECT id, cron_expression FROM telegram_schedules WHERE is_active = TRUE AND cron_expression IS NOT NULL").fetch_all(&state.pg).await {
+            for r in rows {
+                let id: String = r.try_get("id").unwrap_or_default();
+                let expr: String = r.try_get("cron_expression").unwrap_or_default();
+                if cron_matches_minute(&expr, now_wib) {
+                    let st = state.clone();
+                    tokio::spawn(async move { let _ = run_telegram_schedule_now(&st, &id).await; });
+                }
+            }
+        }
+
+        // 5. ClickHouse Optimize Schedules
+        if let Ok(rows) = sqlx::query("SELECT id, cron_expression FROM clickhouse_optimize_schedules WHERE is_active = TRUE").fetch_all(&state.pg).await {
+            for r in rows {
+                let id: String = r.try_get("id").unwrap_or_default();
+                let expr: String = r.try_get("cron_expression").unwrap_or_default();
+                if cron_matches_minute(&expr, now_wib) {
+                    tokio::spawn(run_clickhouse_optimize(state.clone(), id));
+                }
+            }
+        }
+
+        // 6. WAL Alert Schedules
+        if let Ok(rows) = sqlx::query("SELECT id, cron_expression FROM wal_alert_schedules WHERE is_active = TRUE").fetch_all(&state.pg).await {
+            for r in rows {
+                let id: String = r.try_get("id").unwrap_or_default();
+                let expr: String = r.try_get("cron_expression").unwrap_or_default();
+                if cron_matches_minute(&expr, now_wib) {
+                    let st = state.clone();
+                    tokio::spawn(async move { let _ = evaluate_wal_schedule(&st, &id, false).await; });
+                }
+            }
+        }
+
+        // 7. System Alert Schedules
+        if let Ok(rows) = sqlx::query("SELECT * FROM system_alert_schedules WHERE is_active = TRUE").fetch_all(&state.pg).await {
+            for r in rows {
+                let id: String = r.try_get("id").unwrap_or_default();
+                let name: String = r.try_get("name").unwrap_or_default();
+                let expr: String = r.try_get("cron_expression").unwrap_or_default();
+                if cron_matches_minute(&expr, now_wib) {
+                    let metrics = collect_system_metrics();
+                    let ram_pct = metrics["memory"]["usedPercent"].as_f64().unwrap_or(0.0);
+                    let disk_thresh = r.try_get::<i32, _>("disk_threshold_percent").unwrap_or(70) as f64;
+                    let ram_thresh = r.try_get::<i32, _>("ram_threshold_percent").unwrap_or(80) as f64;
+                    let check_ram = r.try_get::<bool, _>("check_ram").unwrap_or(true);
+                    let ch = r.try_get::<Option<String>, _>("channel_ids").ok().flatten().unwrap_or_default();
+                    let over_ram = check_ram && ram_pct >= ram_thresh;
+                    let mut over_disk = false;
+                    if r.try_get::<bool, _>("check_disk").unwrap_or(true) {
+                        if let Some(disks) = metrics["disks"].as_array() {
+                            over_disk = disks.iter().any(|d| d["usedPercent"].as_f64().unwrap_or(0.0) >= disk_thresh);
+                        }
+                    }
+                    if (over_ram || over_disk) && !ch.trim().is_empty() {
+                        let msg = format!("⚠️ System Alert [{name}]: RAM={ram_pct:.1}%");
+                        let _ = send_notification_to_channels(&state.pg, &state.http, &ch, &msg, &msg).await;
+                        let _ = sqlx::query("UPDATE system_alert_schedules SET last_run=CURRENT_TIMESTAMP, last_alert_time=CURRENT_TIMESTAMP, last_status='ALERT_SENT' WHERE id=$1").bind(&id).execute(&state.pg).await;
+                    } else {
+                        let _ = sqlx::query("UPDATE system_alert_schedules SET last_run=CURRENT_TIMESTAMP, last_status='OK' WHERE id=$1").bind(&id).execute(&state.pg).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn token_cleanup_loop(state: AppState) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        let _ = sqlx::query("DELETE FROM sch_sync.refresh_tokens WHERE expires_at < NOW() AND revoked = TRUE")
+            .execute(&state.pg)
+            .await;
+        let _ = sqlx::query("DELETE FROM api_share_tokens WHERE is_used = TRUE OR created_at < NOW() - INTERVAL '7 days'")
+            .execute(&state.pg)
+            .await;
+    }
+}

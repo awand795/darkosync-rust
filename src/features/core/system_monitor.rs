@@ -1,0 +1,296 @@
+﻿use axum::{extract::{Path, State}, http::StatusCode, response::IntoResponse, Json};
+use chrono::NaiveDateTime;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::Row;
+use sysinfo::{Disks, System};
+use uuid::Uuid;
+use super::notifications::send_notification_to_channels;
+use crate::features::AppState;
+
+// â”€â”€ System Monitor & Alert Schedules â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+#[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemAlertScheduleDto {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default = "def_all_disk")]
+    pub target_disk: String,
+    #[serde(default = "def_70")]
+    pub disk_threshold_percent: i32,
+    #[serde(default = "def_80")]
+    pub ram_threshold_percent: i32,
+    #[serde(default = "def_true")]
+    pub check_disk: bool,
+    #[serde(default = "def_true")]
+    pub check_ram: bool,
+    #[serde(default = "def_cron5")]
+    pub cron_expression: String,
+    pub channel_ids: Option<String>,
+    #[serde(rename = "active", alias = "isActive", default = "def_true")]
+    #[sqlx(rename = "is_active")]
+    pub is_active: bool,
+    #[serde(default = "def_30")]
+    pub cooldown_minutes: i32,
+    pub last_run: Option<NaiveDateTime>,
+    pub last_status: Option<String>,
+    pub last_alert_time: Option<NaiveDateTime>,
+    pub created_at: Option<NaiveDateTime>,
+}
+
+fn def_all_disk() -> String {
+    "all".to_string()
+}
+fn def_70() -> i32 {
+    70
+}
+fn def_80() -> i32 {
+    80
+}
+fn def_30() -> i32 {
+    30
+}
+fn def_true() -> bool {
+    true
+}
+fn def_cron5() -> String {
+    "0 */5 * * * *".to_string()
+}
+
+pub fn collect_system_metrics() -> Value {
+    let mut sys = System::new_all();
+    sys.refresh_all();
+    let disks = Disks::new_with_refreshed_list();
+
+    let total_mem = sys.total_memory();
+    let used_mem = sys.used_memory();
+    let free_mem = sys.free_memory();
+    let avail_mem = sys.available_memory();
+    let mem_pct = if total_mem > 0 {
+        (used_mem as f64 / total_mem as f64) * 100.0
+    } else {
+        0.0
+    };
+    let swap_total = sys.total_swap();
+    let swap_used = sys.used_swap();
+    let swap_pct = if swap_total > 0 {
+        (swap_used as f64 / swap_total as f64) * 100.0
+    } else {
+        0.0
+    };
+    let load = System::load_average();
+
+    let disk_list: Vec<Value> = disks
+        .iter()
+        .map(|d| {
+            let tot = d.total_space();
+            let avail = d.available_space();
+            let used = tot.saturating_sub(avail);
+            let pct = if tot > 0 {
+                (used as f64 / tot as f64) * 100.0
+            } else {
+                0.0
+            };
+            json!({
+                "filesystem": d.name().to_string_lossy(),
+                "mount": d.mount_point().to_string_lossy(),
+                "totalBytes": tot,
+                "usedBytes": used,
+                "freeBytes": avail,
+                "usagePercent": (pct * 100.0).round() / 100.0,
+                "targetMatch": true
+            })
+        })
+        .collect();
+
+    json!({
+        "hostName": System::host_name().unwrap_or_else(|| "darkosync-rust".to_string()),
+        "osName": System::long_os_version().unwrap_or_else(|| "Linux".to_string()),
+        "cpuCores": sys.cpus().len(),
+        "cpuUsagePercent": (sys.global_cpu_usage() as f64 * 100.0).round() / 100.0,
+        "systemLoad1m": load.one,
+        "systemLoad5m": load.five,
+        "systemLoad15m": load.fifteen,
+        "uptimeSeconds": System::uptime(),
+        "memory": {
+            "totalBytes": total_mem,
+            "usedBytes": used_mem,
+            "freeBytes": free_mem,
+            "availableBytes": avail_mem,
+            "usagePercent": (mem_pct * 100.0).round() / 100.0,
+            "swapTotalBytes": swap_total,
+            "swapUsedBytes": swap_used,
+            "swapUsagePercent": (swap_pct * 100.0).round() / 100.0
+        },
+        "disks": disk_list
+    })
+}
+
+pub(super) async fn system_metrics() -> impl IntoResponse {
+    Json(collect_system_metrics())
+}
+
+pub(super) async fn list_system_alerts(State(state): State<AppState>) -> impl IntoResponse {
+    match sqlx::query_as::<_, SystemAlertScheduleDto>(
+        "SELECT id, name, target_disk, disk_threshold_percent, ram_threshold_percent, check_disk, check_ram, cron_expression, channel_ids, is_active, cooldown_minutes, last_run, last_status, last_alert_time, created_at FROM system_alert_schedules ORDER BY created_at DESC",
+    )
+    .fetch_all(&state.pg)
+    .await
+    {
+        Ok(rows) => (StatusCode::OK, Json(json!(rows))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+pub(super) async fn get_system_alert(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match sqlx::query_as::<_, SystemAlertScheduleDto>(
+        "SELECT id, name, target_disk, disk_threshold_percent, ram_threshold_percent, check_disk, check_ram, cron_expression, channel_ids, is_active, cooldown_minutes, last_run, last_status, last_alert_time, created_at FROM system_alert_schedules WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_optional(&state.pg)
+    .await
+    {
+        Ok(Some(row)) => (StatusCode::OK, Json(json!(row))),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+pub(super) async fn create_system_alert(
+    State(state): State<AppState>,
+    Json(mut body): Json<SystemAlertScheduleDto>,
+) -> impl IntoResponse {
+    if body.id.trim().is_empty() {
+        body.id = Uuid::new_v4().to_string();
+    }
+    match sqlx::query_as::<_, SystemAlertScheduleDto>(
+        r#"
+        INSERT INTO system_alert_schedules
+            (id, name, target_disk, disk_threshold_percent, ram_threshold_percent, check_disk, check_ram, cron_expression, channel_ids, is_active, cooldown_minutes)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        RETURNING id, name, target_disk, disk_threshold_percent, ram_threshold_percent, check_disk, check_ram, cron_expression, channel_ids, is_active, cooldown_minutes, last_run, last_status, last_alert_time, created_at
+        "#,
+    )
+    .bind(&body.id)
+    .bind(&body.name)
+    .bind(&body.target_disk)
+    .bind(body.disk_threshold_percent)
+    .bind(body.ram_threshold_percent)
+    .bind(body.check_disk)
+    .bind(body.check_ram)
+    .bind(&body.cron_expression)
+    .bind(&body.channel_ids)
+    .bind(body.is_active)
+    .bind(body.cooldown_minutes)
+    .fetch_one(&state.pg)
+    .await
+    {
+        Ok(saved) => (StatusCode::OK, Json(json!(saved))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+pub(super) async fn update_system_alert(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SystemAlertScheduleDto>,
+) -> impl IntoResponse {
+    match sqlx::query_as::<_, SystemAlertScheduleDto>(
+        r#"
+        UPDATE system_alert_schedules
+        SET name=$2, target_disk=$3, disk_threshold_percent=$4, ram_threshold_percent=$5,
+            check_disk=$6, check_ram=$7, cron_expression=$8, channel_ids=$9, is_active=$10, cooldown_minutes=$11
+        WHERE id=$1
+        RETURNING id, name, target_disk, disk_threshold_percent, ram_threshold_percent, check_disk, check_ram, cron_expression, channel_ids, is_active, cooldown_minutes, last_run, last_status, last_alert_time, created_at
+        "#,
+    )
+    .bind(&id)
+    .bind(&body.name)
+    .bind(&body.target_disk)
+    .bind(body.disk_threshold_percent)
+    .bind(body.ram_threshold_percent)
+    .bind(body.check_disk)
+    .bind(body.check_ram)
+    .bind(&body.cron_expression)
+    .bind(&body.channel_ids)
+    .bind(body.is_active)
+    .bind(body.cooldown_minutes)
+    .fetch_one(&state.pg)
+    .await
+    {
+        Ok(saved) => (StatusCode::OK, Json(json!(saved))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+pub(super) async fn toggle_system_alert(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let active = body.get("active").and_then(|v| v.as_bool()).unwrap_or(true);
+    let _ = sqlx::query("UPDATE system_alert_schedules SET is_active = $2 WHERE id = $1")
+        .bind(&id)
+        .bind(active)
+        .execute(&state.pg)
+        .await;
+    StatusCode::OK
+}
+
+pub(super) async fn delete_system_alert(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let _ = sqlx::query("DELETE FROM system_alert_schedules WHERE id = $1")
+        .bind(&id)
+        .execute(&state.pg)
+        .await;
+    StatusCode::OK
+}
+
+pub(super) async fn test_system_alert(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let row = match sqlx::query_as::<_, SystemAlertScheduleDto>(
+        "SELECT id, name, target_disk, disk_threshold_percent, ram_threshold_percent, check_disk, check_ram, cron_expression, channel_ids, is_active, cooldown_minutes, last_run, last_status, last_alert_time, created_at FROM system_alert_schedules WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_optional(&state.pg)
+    .await
+    {
+        Ok(Some(r)) => r,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "success": false, "error": "Schedule not found" })),
+            )
+        }
+    };
+    let metrics = collect_system_metrics();
+    let ram_pct = metrics["memory"]["usagePercent"].as_f64().unwrap_or(0.0);
+    let msg = format!(
+        "<b>[TEST SYSTEM ALERT] {}</b>\nRAM: {:.1}% (Threshold: {}%)\nHost: {}",
+        row.name,
+        ram_pct,
+        row.ram_threshold_percent,
+        metrics["hostName"].as_str().unwrap_or("-")
+    );
+    let cids = row.channel_ids.unwrap_or_default();
+    match send_notification_to_channels(&state.pg, &state.http, &cids, &msg, &msg).await {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(json!({ "success": true, "message": "Test alert notification sent successfully!" })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "error": e })),
+        ),
+    }
+}
+

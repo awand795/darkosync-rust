@@ -1,0 +1,357 @@
+﻿use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::infra::db_drivers::{self, ColumnDetailedInfo, TargetConnSpec};
+use crate::infra::ssh_tunnel::SshTunnelManager;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffRow {
+    pub row_key: String,
+    pub status: String, // "MATCH" | "DIFFERENT" | "SOURCE_ONLY" | "TARGET_ONLY"
+    pub cells: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnDiff {
+    pub column_name: String,
+    pub status: String, // "IDENTICAL" | "DIFFERENT" | "SOURCE_ONLY" | "TARGET_ONLY"
+    pub source_type: Option<String>,
+    pub target_type: Option<String>,
+    pub source_nullable: Option<String>,
+    pub target_nullable: Option<String>,
+    pub source_size: Option<i64>,
+    pub target_size: Option<i64>,
+    pub primary_key_source: bool,
+    pub primary_key_target: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaCompareResult {
+    pub table_name: String,
+    pub status: String,
+    pub column_diffs: Vec<ColumnDiff>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompareOutput {
+    pub columns: Vec<String>,
+    pub rows: Vec<DiffRow>,
+    pub total_source_rows: usize,
+    pub total_target_rows: usize,
+    pub match_count: usize,
+    pub different_count: usize,
+    pub source_only_count: usize,
+    pub target_only_count: usize,
+}
+
+fn norm_scalar(v: &Value) -> String {
+    match v {
+        Value::Null => "".to_string(),
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if (f.fract()).abs() < 1e-9 && f.abs() < 9e15 {
+                    format!("{}", f as i64)
+                } else {
+                    format!("{f}")
+                }
+            } else {
+                n.to_string()
+            }
+        }
+        Value::Bool(b) => b.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn build_row_key(row: &Map<String, Value>, pks: &[String], fallback_idx: usize) -> String {
+    if pks.is_empty() {
+        return format!("row_{fallback_idx}");
+    }
+    pks.iter()
+        .map(|pk| {
+            let v = find_ci(row, pk).unwrap_or(&Value::Null);
+            norm_scalar(v)
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn find_ci<'a>(row: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    if let Some(v) = row.get(key) {
+        return Some(v);
+    }
+    row.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
+}
+
+pub fn compare_datasets(
+    src_cols: Vec<String>,
+    src_rows: Vec<Map<String, Value>>,
+    tgt_cols: Vec<String>,
+    tgt_rows: Vec<Map<String, Value>>,
+    primary_keys: &[String],
+    exclude_columns: &[String],
+    return_matched_rows: bool,
+) -> CompareOutput {
+    let excl: HashSet<String> = exclude_columns.iter().map(|s| s.to_ascii_lowercase()).collect();
+
+    let mut all_cols = Vec::new();
+    let mut seen = HashSet::new();
+    for c in src_cols.iter().chain(tgt_cols.iter()) {
+        let lower = c.to_ascii_lowercase();
+        if !excl.contains(&lower) && seen.insert(lower) {
+            all_cols.push(c.clone());
+        }
+    }
+
+    let mut tgt_map: HashMap<String, Map<String, Value>> = HashMap::with_capacity(tgt_rows.len());
+    let mut tgt_keys_order: Vec<String> = Vec::with_capacity(tgt_rows.len());
+    for (i, r) in tgt_rows.iter().enumerate() {
+        let k = build_row_key(r, primary_keys, i);
+        tgt_keys_order.push(k.clone());
+        tgt_map.insert(k, r.clone());
+    }
+
+    let mut matched_tgt_keys: HashSet<String> = HashSet::new();
+    let mut out_rows: Vec<DiffRow> = Vec::new();
+    let mut match_count = 0usize;
+    let mut different_count = 0usize;
+    let mut source_only_count = 0usize;
+    let mut target_only_count = 0usize;
+
+    for (i, sr) in src_rows.iter().enumerate() {
+        let k = build_row_key(sr, primary_keys, i);
+        if let Some(tr) = tgt_map.get(&k) {
+            matched_tgt_keys.insert(k.clone());
+            let mut has_diff = false;
+            let mut cells = Map::new();
+            for col in &all_cols {
+                let sv = find_ci(sr, col).cloned().unwrap_or(Value::Null);
+                let tv = find_ci(tr, col).cloned().unwrap_or(Value::Null);
+                let is_diff = norm_scalar(&sv) != norm_scalar(&tv);
+                if is_diff {
+                    has_diff = true;
+                }
+                cells.insert(
+                    col.clone(),
+                    json!({
+                        "sourceValue": sv,
+                        "targetValue": tv,
+                        "isDifferent": is_diff
+                    }),
+                );
+            }
+            if has_diff {
+                different_count += 1;
+                out_rows.push(DiffRow {
+                    row_key: k,
+                    status: "DIFFERENT".to_string(),
+                    cells,
+                });
+            } else {
+                match_count += 1;
+                if return_matched_rows {
+                    out_rows.push(DiffRow {
+                        row_key: k,
+                        status: "MATCH".to_string(),
+                        cells,
+                    });
+                }
+            }
+        } else {
+            source_only_count += 1;
+            let mut cells = Map::new();
+            for col in &all_cols {
+                let sv = find_ci(sr, col).cloned().unwrap_or(Value::Null);
+                cells.insert(
+                    col.clone(),
+                    json!({
+                        "sourceValue": sv,
+                        "targetValue": Value::Null,
+                        "isDifferent": true
+                    }),
+                );
+            }
+            out_rows.push(DiffRow {
+                row_key: k,
+                status: "SOURCE_ONLY".to_string(),
+                cells,
+            });
+        }
+    }
+
+    for k in tgt_keys_order {
+        if matched_tgt_keys.contains(&k) {
+            continue;
+        }
+        if let Some(tr) = tgt_map.get(&k) {
+            target_only_count += 1;
+            let mut cells = Map::new();
+            for col in &all_cols {
+                let tv = find_ci(tr, col).cloned().unwrap_or(Value::Null);
+                cells.insert(
+                    col.clone(),
+                    json!({
+                        "sourceValue": Value::Null,
+                        "targetValue": tv,
+                        "isDifferent": true
+                    }),
+                );
+            }
+            out_rows.push(DiffRow {
+                row_key: k,
+                status: "TARGET_ONLY".to_string(),
+                cells,
+            });
+        }
+    }
+
+    CompareOutput {
+        columns: all_cols,
+        rows: out_rows,
+        total_source_rows: src_rows.len(),
+        total_target_rows: tgt_rows.len(),
+        match_count,
+        different_count,
+        source_only_count,
+        target_only_count,
+    }
+}
+
+pub fn build_query_for_compare(
+    spec: &TargetConnSpec,
+    table_name: Option<&str>,
+    custom_query: Option<&str>,
+    sort_columns: &[String],
+) -> Result<String, String> {
+    if let Some(q) = custom_query.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(q.trim_end_matches(';').to_string());
+    }
+    let tbl = table_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "tableName atau customQuery wajib diisi.".to_string())?;
+    let qualified = db_drivers::format_qualified_table(spec, "", tbl);
+    let mut sql = format!("SELECT * FROM {qualified}");
+    if !sort_columns.is_empty() {
+        sql.push_str(&format!(" ORDER BY {}", sort_columns.join(", ")));
+    }
+    Ok(sql)
+}
+
+pub async fn schema_compare_table(
+    src_spec: &TargetConnSpec,
+    tgt_spec: &TargetConnSpec,
+    ssh_mgr: &SshTunnelManager,
+    table_name: &str,
+) -> Result<SchemaCompareResult, String> {
+    let src_cols = db_drivers::get_table_columns_detailed(src_spec, ssh_mgr, "", table_name).await?;
+    let tgt_cols = db_drivers::get_table_columns_detailed(tgt_spec, ssh_mgr, "", table_name).await?;
+
+    let src_map: HashMap<String, ColumnDetailedInfo> = src_cols
+        .iter()
+        .map(|c| (c.name.to_ascii_lowercase(), c.clone()))
+        .collect();
+    let tgt_map: HashMap<String, ColumnDetailedInfo> = tgt_cols
+        .iter()
+        .map(|c| (c.name.to_ascii_lowercase(), c.clone()))
+        .collect();
+
+    let mut ordered_names = Vec::new();
+    let mut seen = HashSet::new();
+    for c in src_cols.iter().chain(tgt_cols.iter()) {
+        let k = c.name.to_ascii_lowercase();
+        if seen.insert(k) {
+            ordered_names.push(c.name.clone());
+        }
+    }
+
+    let mut overall_status = if src_cols.is_empty() && !tgt_cols.is_empty() {
+        "TARGET_ONLY"
+    } else if !src_cols.is_empty() && tgt_cols.is_empty() {
+        "SOURCE_ONLY"
+    } else {
+        "IDENTICAL"
+    };
+
+    let mut diffs = Vec::new();
+    for cname in ordered_names {
+        let lower = cname.to_ascii_lowercase();
+        let sc = src_map.get(&lower);
+        let tc = tgt_map.get(&lower);
+        match (sc, tc) {
+            (Some(s), Some(t)) => {
+                let is_diff = !s.data_type.eq_ignore_ascii_case(&t.data_type)
+                    || s.nullable != t.nullable
+                    || s.is_pk != t.is_pk;
+                if is_diff && overall_status == "IDENTICAL" {
+                    overall_status = "DIFFERENT";
+                }
+                diffs.push(ColumnDiff {
+                    column_name: s.name.clone(),
+                    status: if is_diff { "DIFFERENT" } else { "IDENTICAL" }.to_string(),
+                    source_type: Some(s.data_type.clone()),
+                    target_type: Some(t.data_type.clone()),
+                    source_nullable: Some(if s.nullable { "YES" } else { "NO" }.to_string()),
+                    target_nullable: Some(if t.nullable { "YES" } else { "NO" }.to_string()),
+                    source_size: s.column_size,
+                    target_size: t.column_size,
+                    primary_key_source: s.is_pk,
+                    primary_key_target: t.is_pk,
+                });
+            }
+            (Some(s), None) => {
+                if overall_status == "IDENTICAL" {
+                    overall_status = "DIFFERENT";
+                }
+                diffs.push(ColumnDiff {
+                    column_name: s.name.clone(),
+                    status: "SOURCE_ONLY".to_string(),
+                    source_type: Some(s.data_type.clone()),
+                    target_type: None,
+                    source_nullable: Some(if s.nullable { "YES" } else { "NO" }.to_string()),
+                    target_nullable: None,
+                    source_size: s.column_size,
+                    target_size: None,
+                    primary_key_source: s.is_pk,
+                    primary_key_target: false,
+                });
+            }
+            (None, Some(t)) => {
+                if overall_status == "IDENTICAL" {
+                    overall_status = "DIFFERENT";
+                }
+                diffs.push(ColumnDiff {
+                    column_name: t.name.clone(),
+                    status: "TARGET_ONLY".to_string(),
+                    source_type: None,
+                    target_type: Some(t.data_type.clone()),
+                    source_nullable: None,
+                    target_nullable: Some(if t.nullable { "YES" } else { "NO" }.to_string()),
+                    source_size: None,
+                    target_size: t.column_size,
+                    primary_key_source: false,
+                    primary_key_target: t.is_pk,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    Ok(SchemaCompareResult {
+        table_name: table_name.to_string(),
+        status: overall_status.to_string(),
+        column_diffs: diffs,
+    })
+}
+
