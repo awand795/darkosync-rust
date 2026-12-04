@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use std::collections::HashMap;
 use uuid::Uuid;
+use super::crud::normalize_path;
 use super::gateway;
 use super::models::{ApiEndpointDto, SELECT_ALL_COLS};
 use super::upload::{extract_client_ip, extract_multipart_into_params, is_ip_allowed, process_file_upload_and_s3};

@@ -1,21 +1,25 @@
 # syntax=docker/dockerfile:1.4
-FROM rust:slim-bookworm AS builder
+FROM lukemathwalker/cargo-chef:latest-rust-1-slim-bookworm AS chef
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends lld && rm -rf /var/lib/apt/lists/*
 ENV CARGO_BUILD_JOBS=2
+ENV RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 
-# Cache dependencies first
-COPY Cargo.toml ./
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs
+FROM chef AS planner
+COPY Cargo.toml Cargo.loc[k] ./
+COPY src ./src
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS cacher
+COPY --from=planner /app/recipe.json recipe.json
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/app/target \
-    RUSTFLAGS="-A warnings" cargo build --release && rm -rf src
+    cargo chef cook --release --recipe-path recipe.json
 
-# Build actual source
+FROM cacher AS builder
+COPY Cargo.toml ./
 COPY src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/app/target \
-    touch src/main.rs && \
-    cargo build --release && \
+    cargo build --release --bin darkosync-rust && \
     cp /app/target/release/darkosync-rust /darkosync-rust
 
 FROM debian:bookworm-slim

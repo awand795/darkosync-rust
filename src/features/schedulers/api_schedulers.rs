@@ -18,6 +18,8 @@ type HmacSha256 = Hmac<Sha256>;
 pub const TRIGGER_RETRY_ZSET_KEY: &str = "darkosync:triggers:retry_zset";
 pub const TRIGGER_DLQ_KEY: &str = "darkosync:triggers:dlq";
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ApiSchedulerDto {
     #[serde(default)]
     pub id: String,

@@ -321,6 +321,3 @@ pub(super) async fn delete_schedule(State(state): State<AppState>, Path(id): Pat
     let _ = sqlx::query("DELETE FROM telegram_schedules WHERE id = $1").bind(&id).execute(&state.pg).await;
     Json(json!({ "success": true }))
 }
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]

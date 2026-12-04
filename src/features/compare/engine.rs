@@ -2,10 +2,6 @@
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
-
 use crate::infra::db_drivers::{self, ColumnDetailedInfo, TargetConnSpec};
 use crate::infra::ssh_tunnel::SshTunnelManager;
 
@@ -52,7 +48,7 @@ pub struct CompareOutput {
     pub target_only_count: usize,
 }
 
-fn norm_scalar(v: &Value) -> String {
+pub fn norm_scalar(v: &Value) -> String {
     match v {
         Value::Null => "".to_string(),
         Value::String(s) => s.trim().to_string(),

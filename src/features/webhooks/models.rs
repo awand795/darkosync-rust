@@ -5,6 +5,8 @@ use sqlx::Row;
 pub const WEBHOOK_QUEUE_KEY: &str = "darkosync:webhooks:queue";
 pub const WEBHOOK_DLQ_KEY: &str = "darkosync:webhooks:dlq";
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WebhookConfigDto {
     #[serde(default)]
     pub id: String,

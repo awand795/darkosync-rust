@@ -6,6 +6,8 @@ use sqlx::Row;
 use uuid::Uuid;
 use crate::features::AppState;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TelegramBotDto {
     #[serde(default)]
     pub id: String,
@@ -18,8 +20,6 @@ pub struct TelegramBotDto {
     pub updated_at: Option<NaiveDateTime>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub fn default_true() -> bool { true }
 pub fn row_to_bot(r: &sqlx::postgres::PgRow) -> TelegramBotDto {
     TelegramBotDto {

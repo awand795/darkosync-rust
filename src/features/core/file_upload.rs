@@ -3,6 +3,7 @@ use chrono::NaiveDateTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
+use uuid::Uuid;
 use crate::features::compare::routes::parse_spreadsheet_or_csv;
 use crate::features::AppState;
 

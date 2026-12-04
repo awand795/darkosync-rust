@@ -2,7 +2,7 @@
 use crate::infra::ssh_tunnel::{SshTunnelConfig, SshTunnelManager};
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
 use futures_util::TryStreamExt;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{PgPool, Row};

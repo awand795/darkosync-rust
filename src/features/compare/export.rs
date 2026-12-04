@@ -1,6 +1,8 @@
 ﻿use rust_xlsxwriter::{Color, Format, Workbook};
-use super::engine::CompareOutput;
-use crate::infra::db_drivers;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use super::engine::{norm_scalar, CompareOutput};
+use crate::infra::db_drivers::{self, TargetConnSpec};
 
 pub fn export_excel_bytes(out: &CompareOutput, filter_status: &str) -> Result<Vec<u8>, String> {
     let mut wb = Workbook::new();

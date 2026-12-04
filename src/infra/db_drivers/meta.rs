@@ -1,7 +1,7 @@
-﻿use serde_json::Value;
+﻿use serde_json::{json, Value};
 use sqlx::Row;
 use std::collections::HashMap;
-use super::{clickhouse::*, spec::*};
+use super::{clickhouse::*, query::execute_query_rows, spec::*};
 use crate::infra::ssh_tunnel::SshTunnelManager;
 
 pub async fn test_connection(

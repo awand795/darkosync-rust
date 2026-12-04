@@ -43,7 +43,8 @@ sysinfo = "0.32"
 rust_decimal = "1"
 
 [profile.release]
-opt-level = 2
+opt-level = 3
+panic = "abort"
 lto = false
 codegen-units = 16
 debug = false

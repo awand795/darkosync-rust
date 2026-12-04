@@ -1,4 +1,4 @@
-﻿use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, Json};
+﻿use axum::{extract::{Path, State}, http::{header, HeaderMap, StatusCode}, response::{IntoResponse, Response}, Json};
 use chrono::NaiveDateTime;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -32,7 +32,7 @@ pub(super) async fn get_endpoint(State(state): State<AppState>, Path(id): Path<S
     }
 }
 
-fn normalize_path(raw: &str) -> String {
+pub(super) fn normalize_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with('/') {
         trimmed.to_string()

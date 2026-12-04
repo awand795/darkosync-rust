@@ -270,28 +270,28 @@ pub(super) async fn ext_list_watchers(State(state): State<AppState>, headers: He
     Json(list).into_response()
 }
 
-pub(super) async fn ext_super::watchers::create_watcher(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<TokenQuery>, Json(body): Json<super::watchers::TelegramWatcherDto>) -> impl IntoResponse {
+pub(super) async fn ext_create_watcher(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<TokenQuery>, Json(body): Json<super::watchers::TelegramWatcherDto>) -> impl IntoResponse {
     if !authenticate_external_token(&state.pg, &headers, q.token.as_deref()).await {
         return unauth_external();
     }
     super::watchers::create_watcher(State(state), Json(body)).await.into_response()
 }
 
-pub(super) async fn ext_super::watchers::update_watcher(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap, Query(q): Query<TokenQuery>, Json(body): Json<super::watchers::TelegramWatcherDto>) -> impl IntoResponse {
+pub(super) async fn ext_update_watcher(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap, Query(q): Query<TokenQuery>, Json(body): Json<super::watchers::TelegramWatcherDto>) -> impl IntoResponse {
     if !authenticate_external_token(&state.pg, &headers, q.token.as_deref()).await {
         return unauth_external();
     }
     super::watchers::update_watcher(State(state), Path(id), Json(body)).await.into_response()
 }
 
-pub(super) async fn ext_super::watchers::toggle_watcher(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap, Query(q): Query<TokenQuery>) -> impl IntoResponse {
+pub(super) async fn ext_toggle_watcher(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap, Query(q): Query<TokenQuery>) -> impl IntoResponse {
     if !authenticate_external_token(&state.pg, &headers, q.token.as_deref()).await {
         return unauth_external();
     }
     super::watchers::toggle_watcher(State(state), Path(id)).await.into_response()
 }
 
-pub(super) async fn ext_super::watchers::delete_watcher(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap, Query(q): Query<TokenQuery>) -> impl IntoResponse {
+pub(super) async fn ext_delete_watcher(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap, Query(q): Query<TokenQuery>) -> impl IntoResponse {
     if !authenticate_external_token(&state.pg, &headers, q.token.as_deref()).await {
         return unauth_external();
     }

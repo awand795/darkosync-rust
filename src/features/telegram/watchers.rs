@@ -8,6 +8,8 @@ use super::sender::*;
 use crate::features::AppState;
 use crate::infra::db_drivers;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TelegramWatcherDto {
     #[serde(default)]
     pub id: String,

@@ -12,6 +12,8 @@ use crate::infra::db_drivers;
 fn default_cmp_group() -> Option<String> { Some("General".into()) }
 fn default_cmp_true() -> bool { true }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScheduleConfigDto {
     #[serde(default)]
     pub id: String,
