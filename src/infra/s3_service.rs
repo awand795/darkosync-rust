@@ -368,7 +368,10 @@ impl S3Service {
         max_keys: usize,
     ) -> Result<serde_json::Value, String> {
         let bucket_region = self.resolve_bucket_region(p, bucket).await;
-        let clean_prefix = prefix.trim().to_string();
+        let mut clean_prefix = prefix.trim().to_string();
+        if !clean_prefix.is_empty() && !clean_prefix.ends_with('/') {
+            clean_prefix.push('/');
+        }
         let target_month = if month.trim().is_empty() { "ALL" } else { month.trim() };
         let target_date = if date.trim().is_empty() { "ALL" } else { date.trim() };
         let page_limit = max_keys.clamp(50, 2000);
