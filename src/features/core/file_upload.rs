@@ -2,7 +2,7 @@
 use chrono::NaiveDateTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::Row;
+use sqlx::{Column, Row};
 use uuid::Uuid;
 use crate::features::compare::routes::parse_spreadsheet_or_csv;
 use crate::features::AppState;
@@ -10,7 +10,7 @@ use crate::features::AppState;
 // â”€â”€ File Upload (sch_excel) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[derive(Deserialize)]
-struct PreviewPageQuery {
+pub(super) struct PreviewPageQuery {
     #[serde(default = "def_page1")]
     page: usize,
     #[serde(default = "def_ps50", rename = "pageSize")]

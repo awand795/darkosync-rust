@@ -250,7 +250,7 @@ pub(super) async fn rename_webhook_group(
 }
 
 #[derive(Deserialize)]
-struct LogsQuery {
+pub(super) struct LogsQuery {
     limit: Option<i64>,
 }
 
@@ -344,7 +344,7 @@ pub(super) async fn get_queue_stats(State(state): State<AppState>) -> impl IntoR
 }
 
 #[derive(Deserialize)]
-struct ReplayQuery {
+pub(super) struct ReplayQuery {
     limit: Option<usize>,
 }
 

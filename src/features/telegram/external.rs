@@ -10,7 +10,7 @@ use crate::features::AppState;
 
 
 #[derive(Deserialize)]
-struct TokenQuery {
+pub(super) struct TokenQuery {
     token: Option<String>,
 }
 
@@ -248,7 +248,7 @@ pub(super) async fn external_trigger_watcher(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ExtFilterQuery {
+pub(super) struct ExtFilterQuery {
     token: Option<String>,
     active_only: Option<bool>,
     group_name: Option<String>,

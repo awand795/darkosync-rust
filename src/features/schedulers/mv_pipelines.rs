@@ -26,7 +26,7 @@ async fn resolve_clickhouse_spec(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MvConnQuery {
+pub(super) struct MvConnQuery {
     connection_id: Option<String>,
     source_table: Option<String>,
     kode_data: Option<String>,

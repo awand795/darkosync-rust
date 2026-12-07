@@ -1,5 +1,4 @@
 ﻿use axum::{body::Bytes, extract::{FromRequest, Multipart, Path, Query, Request, State}, http::{header, HeaderMap, Method, StatusCode}, response::{IntoResponse, Response}, Json};
-use chrono::Utc;
 use regex::Regex;
 use serde_json::{json, Value};
 use sqlx::Row;
@@ -8,7 +7,7 @@ use uuid::Uuid;
 use super::crud::normalize_path;
 use super::gateway;
 use super::models::{ApiEndpointDto, SELECT_ALL_COLS};
-use super::upload::{extract_client_ip, extract_multipart_into_params, is_ip_allowed, process_file_upload_and_s3};
+use super::upload::extract_multipart_into_params;
 use crate::features::core::broadcast_realtime_event;
 use crate::features::AppState;
 use crate::infra::{db_drivers, jwt_auth, mailer};
@@ -479,8 +478,8 @@ pub(super) async fn execute_endpoint_pipeline(
         sql = sql.replace("{{filters}}", &rep);
     }
 
-    // Auto-bind omitted named parameters as NULL
-    let param_re = Regex::new(r"(?<!:):([a-zA-Z0-9_]+)").unwrap();
+    // Auto-bind omitted named parameters as NULL (ignore 'literals' and ::casts)
+    let param_re = Regex::new(r"(?s)'[^']*'|::[a-zA-Z0-9_]+|:([a-zA-Z_][a-zA-Z0-9_]*)").unwrap();
     for cap in param_re.captures_iter(&sql) {
         if let Some(m) = cap.get(1) {
             all_params.entry(m.as_str().to_string()).or_insert(Value::Null);

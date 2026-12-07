@@ -317,7 +317,7 @@ pub(super) async fn clear_schedule_results(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ResultRowsQuery {
+pub(super) struct ResultRowsQuery {
     table_name: Option<String>,
 }
 

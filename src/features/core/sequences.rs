@@ -8,12 +8,12 @@ use crate::features::AppState;
 // â”€â”€ Sequence Registry â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[derive(Deserialize)]
-struct SeqKeyQuery {
+pub(super) struct SeqKeyQuery {
     key: String,
 }
 
 #[derive(Deserialize)]
-struct SeqResetQuery {
+pub(super) struct SeqResetQuery {
     #[serde(default)]
     value: i64,
 }

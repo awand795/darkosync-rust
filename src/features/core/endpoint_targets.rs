@@ -3,7 +3,7 @@ use chrono::NaiveDateTime;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use uuid::Uuid;
 use crate::features::AppState;
 

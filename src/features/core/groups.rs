@@ -1,14 +1,13 @@
 ﻿use axum::{extract::{Query, State}, http::StatusCode, response::IntoResponse, Json};
-use chrono::NaiveDateTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use crate::features::AppState;
 
 // â”€â”€ App Groups â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[derive(Deserialize)]
-struct GroupModuleQuery {
+pub(super) struct GroupModuleQuery {
     #[serde(default = "def_all")]
     module: String,
     name: Option<String>,

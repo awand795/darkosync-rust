@@ -8,6 +8,8 @@ use super::sender::*;
 use crate::features::AppState;
 use crate::infra::db_drivers;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TelegramScheduleDto {
     #[serde(default)]
     pub id: String,
@@ -41,8 +43,6 @@ pub struct TelegramScheduleDto {
     pub last_run_message: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub fn default_master() -> String { "MASTER".into() }
 pub fn default_max_rows() -> i32 { 50 }
 pub fn default_group() -> Option<String> { Some("General".into()) }

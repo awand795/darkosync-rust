@@ -122,7 +122,6 @@ pub async fn execute_named_sql(
                 }
                 let res = q.execute(&pool).await.map_err(|e| format!("{e}"))?;
                 Ok(NamedExecResult {
-                    columns: Vec::new(),
                     rows: Vec::new(),
                     rows_affected: res.rows_affected(),
                     has_result_set: false,
@@ -133,7 +132,7 @@ pub async fn execute_named_sql(
                     q = bind_pg_val(q, v);
                 }
                 let rows = q.fetch_all(&pool).await.map_err(|e| format!("{e}"))?;
-                let (cols, decoded) = decode_pg_rows(&rows);
+                let (_cols, decoded) = decode_pg_rows(&rows);
                 Ok(NamedExecResult {
                                         rows_affected: decoded.len() as u64,
                     rows: decoded,
@@ -150,7 +149,6 @@ pub async fn execute_named_sql(
                 }
                 let res = q.execute(&pool).await.map_err(|e| format!("{e}"))?;
                 Ok(NamedExecResult {
-                    columns: Vec::new(),
                     rows: Vec::new(),
                     rows_affected: res.rows_affected(),
                     has_result_set: false,
@@ -161,7 +159,7 @@ pub async fn execute_named_sql(
                     q = bind_mysql_val(q, v);
                 }
                 let rows = q.fetch_all(&pool).await.map_err(|e| format!("{e}"))?;
-                let (cols, decoded) = decode_mysql_rows(&rows);
+                let (_cols, decoded) = decode_mysql_rows(&rows);
                 Ok(NamedExecResult {
                                         rows_affected: decoded.len() as u64,
                     rows: decoded,
@@ -175,13 +173,12 @@ pub async fn execute_named_sql(
             if is_mutation {
                 let aff = execute_statement(spec, ssh_mgr, &inlined).await?;
                 Ok(NamedExecResult {
-                    columns: Vec::new(),
                     rows: Vec::new(),
                     rows_affected: aff,
                     has_result_set: false,
                 })
             } else {
-                let (cols, decoded) = execute_query_rows(spec, ssh_mgr, &inlined).await?;
+                let (_cols, decoded) = execute_query_rows(spec, ssh_mgr, &inlined).await?;
                 Ok(NamedExecResult {
                                         rows_affected: decoded.len() as u64,
                     rows: decoded,

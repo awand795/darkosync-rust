@@ -2,7 +2,6 @@
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::Row;
 use sysinfo::{Disks, System};
 use uuid::Uuid;
 use super::notifications::send_notification_to_channels;

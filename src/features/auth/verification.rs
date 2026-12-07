@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::features::AppState;
 use crate::infra::{db_drivers, jwt_auth};
 
+#[derive(Deserialize)]
 pub struct VerifyEmailQuery {
     pub token: Option<String>,
     pub endpoint_id: Option<String>,
@@ -16,7 +17,7 @@ pub struct VerifyEmailQuery {
 pub async fn verify_email_get(
     State(state): State<AppState>,
     Query(q): Query<VerifyEmailQuery>,
-) -> impl IntoResponse {
+) -> (StatusCode, Html<String>) {
     let token = q.token.unwrap_or_default().trim().to_string();
     if token.is_empty() {
         return (

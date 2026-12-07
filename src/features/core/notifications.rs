@@ -1,7 +1,7 @@
 ﻿use axum::{extract::{Path, State}, http::StatusCode, response::IntoResponse, Json};
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 use crate::features::AppState;

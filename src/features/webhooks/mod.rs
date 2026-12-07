@@ -6,7 +6,7 @@ pub mod ingestion;
 pub mod models;
 
 pub use ingestion::process_webhook_ingestion;
-pub use models::{row_to_webhook, WebhookConfigDto, WEBHOOK_DLQ_KEY, WEBHOOK_QUEUE_KEY};
+pub use models::{row_to_webhook, WEBHOOK_DLQ_KEY, WEBHOOK_QUEUE_KEY};
 
 pub fn router() -> Router<AppState> {
     Router::new()

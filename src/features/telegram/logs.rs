@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use crate::features::AppState;
 
-struct LogsFilter {
+#[derive(Deserialize)]
+pub(super) struct LogsFilter {
     search: Option<String>,
     status: Option<String>,
     start_date: Option<String>,

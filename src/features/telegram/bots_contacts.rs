@@ -149,7 +149,7 @@ pub(super) async fn delete_bot(State(state): State<AppState>, Path(id): Path<Str
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ContactsQuery {
+pub(super) struct ContactsQuery {
     bot_id: Option<String>,
     active_only: Option<bool>,
 }

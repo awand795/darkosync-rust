@@ -12,7 +12,7 @@ use crate::features::{AppState, RealtimeEvent};
 // â”€â”€ Realtime SSE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[derive(Deserialize)]
-struct TopicQuery {
+pub(super) struct TopicQuery {
     #[serde(default = "def_general")]
     topic: String,
 }

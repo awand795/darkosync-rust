@@ -1,10 +1,10 @@
 ﻿use axum::{extract::{Path, State}, http::StatusCode, response::IntoResponse, Json};
 use chrono::NaiveDateTime;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use crate::features::AppState;
 
+#[derive(sqlx::FromRow)]
 pub struct AuthAppRow {
     pub id: String,
     pub name: String,

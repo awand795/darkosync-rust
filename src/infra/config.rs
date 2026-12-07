@@ -10,7 +10,9 @@ pub struct AppConfig {
     pub debezium_base_url: String,
     pub kafka_bootstrap_servers: String,
     pub consolidation_db_url: Option<String>,
+    #[allow(dead_code)]
     pub consolidation_db_user: Option<String>,
+    #[allow(dead_code)]
     pub consolidation_db_password: Option<String>,
     pub ginee_base_url: String,
     pub public_backend_url: String,
