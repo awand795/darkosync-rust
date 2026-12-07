@@ -175,18 +175,32 @@ pub(super) async fn cron_dispatcher_loop(state: AppState) {
                     let disk_thresh = r.try_get::<i32, _>("disk_threshold_percent").unwrap_or(70) as f64;
                     let ram_thresh = r.try_get::<i32, _>("ram_threshold_percent").unwrap_or(80) as f64;
                     let check_ram = r.try_get::<bool, _>("check_ram").unwrap_or(true);
+                    let cooldown_mins = r.try_get::<i32, _>("cooldown_minutes").unwrap_or(60) as i64;
+                    let last_alert = r.try_get::<Option<chrono::NaiveDateTime>, _>("last_alert_time").ok().flatten();
+                    let in_cooldown = last_alert
+                        .map(|la| (chrono::Utc::now().naive_utc() - la).num_minutes() < cooldown_mins)
+                        .unwrap_or(false);
                     let ch = r.try_get::<Option<String>, _>("channel_ids").ok().flatten().unwrap_or_default();
                     let over_ram = check_ram && ram_pct >= ram_thresh;
                     let mut over_disk = false;
+                    let mut max_disk_pct = 0.0f64;
                     if r.try_get::<bool, _>("check_disk").unwrap_or(true) {
                         if let Some(disks) = metrics["disks"].as_array() {
-                            over_disk = disks.iter().any(|d| d["usedPercent"].as_f64().unwrap_or(0.0) >= disk_thresh);
+                            for d in disks {
+                                let dp = d["usedPercent"].as_f64().unwrap_or(0.0);
+                                if dp > max_disk_pct { max_disk_pct = dp; }
+                                if dp >= disk_thresh { over_disk = true; }
+                            }
                         }
                     }
                     if (over_ram || over_disk) && !ch.trim().is_empty() {
-                        let msg = format!("⚠️ System Alert [{name}]: RAM={ram_pct:.1}%");
-                        let _ = send_notification_to_channels(&state.pg, &state.http, &ch, &msg, &msg).await;
-                        let _ = sqlx::query("UPDATE system_alert_schedules SET last_run=CURRENT_TIMESTAMP, last_alert_time=CURRENT_TIMESTAMP, last_status='ALERT_SENT' WHERE id=$1").bind(&id).execute(&state.pg).await;
+                        if in_cooldown {
+                            let _ = sqlx::query("UPDATE system_alert_schedules SET last_run=CURRENT_TIMESTAMP, last_status='COOLDOWN' WHERE id=$1").bind(&id).execute(&state.pg).await;
+                        } else {
+                            let msg = format!("⚠️ System Alert [{name}]: RAM={ram_pct:.1}% | Disk={max_disk_pct:.1}%");
+                            let _ = send_notification_to_channels(&state.pg, &state.http, &ch, &msg, &msg).await;
+                            let _ = sqlx::query("UPDATE system_alert_schedules SET last_run=CURRENT_TIMESTAMP, last_alert_time=CURRENT_TIMESTAMP, last_status='ALERT_SENT' WHERE id=$1").bind(&id).execute(&state.pg).await;
+                        }
                     } else {
                         let _ = sqlx::query("UPDATE system_alert_schedules SET last_run=CURRENT_TIMESTAMP, last_status='OK' WHERE id=$1").bind(&id).execute(&state.pg).await;
                     }
@@ -197,13 +211,19 @@ pub(super) async fn cron_dispatcher_loop(state: AppState) {
 }
 
 pub(super) async fn token_cleanup_loop(state: AppState) {
+    let mut ticks: u64 = 0;
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-        let _ = sqlx::query("DELETE FROM sch_sync.refresh_tokens WHERE expires_at < NOW() AND revoked = TRUE")
-            .execute(&state.pg)
-            .await;
-        let _ = sqlx::query("DELETE FROM api_share_tokens WHERE is_used = TRUE OR created_at < NOW() - INTERVAL '7 days'")
-            .execute(&state.pg)
-            .await;
+        tokio::time::sleep(std::time::Duration::from_secs(240)).await;
+        // DB keep-alive ping every 4 minutes (matching KeepAliveService.java)
+        let _ = sqlx::query("SELECT 1").execute(&state.pg).await;
+        ticks += 1;
+        if ticks % 15 == 0 {
+            let _ = sqlx::query("DELETE FROM sch_sync.refresh_tokens WHERE expires_at < NOW() AND revoked = TRUE")
+                .execute(&state.pg)
+                .await;
+            let _ = sqlx::query("DELETE FROM api_share_tokens WHERE is_used = TRUE OR created_at < NOW() - INTERVAL '7 days'")
+                .execute(&state.pg)
+                .await;
+        }
     }
 }

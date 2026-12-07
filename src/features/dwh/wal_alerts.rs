@@ -31,7 +31,7 @@ pub async fn scan_pg_replication_slots(state: &AppState, conn_id: Option<&str>) 
             .map(|s| vec![(cname, s)])
             .unwrap_or_default()
     } else {
-        let rows = sqlx::query("SELECT id, name FROM connections WHERE LOWER(type) IN ('postgresql', 'postgres')")
+        let rows = sqlx::query("SELECT id, name FROM connections WHERE LOWER(db_type) IN ('postgresql', 'postgres')")
             .fetch_all(&state.pg)
             .await
             .unwrap_or_default();
@@ -91,6 +91,7 @@ pub(super) async fn cleanup_replication_slots(State(state): State<AppState>, Que
             if active {
                 if let Some(pid) = sl["active_pid"].as_i64() {
                     let _ = db_drivers::execute_statement(&spec, &state.ssh, &format!("SELECT pg_terminate_backend({pid})")).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
             }
             if db_drivers::execute_statement(&spec, &state.ssh, &format!("SELECT pg_drop_replication_slot('{}')", sname.replace('\'', "''"))).await.is_ok() {
@@ -132,7 +133,7 @@ fn row_to_wal(r: &sqlx::postgres::PgRow) -> WalScheduleDto {
         id: r.try_get("id").unwrap_or_default(),
         name: r.try_get("name").unwrap_or_default(),
         connection_id: r.try_get("connection_id").ok().flatten(),
-        connection_name: None,
+        connection_name: r.try_get::<Option<String>, _>("conn_name").ok().flatten(),
         threshold_mb: r.try_get("threshold_mb").unwrap_or(500),
         cron_expression: r.try_get("cron_expression").unwrap_or_else(|_| "0 */10 * * * *".into()),
         channel_ids: r.try_get("channel_ids").ok().flatten(),
@@ -145,12 +146,14 @@ fn row_to_wal(r: &sqlx::postgres::PgRow) -> WalScheduleDto {
 }
 
 pub(super) async fn list_wal_schedules(State(state): State<AppState>) -> impl IntoResponse {
-    let rows = sqlx::query("SELECT * FROM wal_alert_schedules ORDER BY created_at DESC").fetch_all(&state.pg).await.unwrap_or_default();
+    let rows = sqlx::query("SELECT w.*, c.name AS conn_name FROM wal_alert_schedules w LEFT JOIN connections c ON w.connection_id = c.id ORDER BY w.created_at DESC")
+        .fetch_all(&state.pg).await.unwrap_or_default();
     Json(rows.iter().map(row_to_wal).collect::<Vec<_>>())
 }
 
 pub(super) async fn get_wal_schedule(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    match sqlx::query("SELECT * FROM wal_alert_schedules WHERE id = $1").bind(&id).fetch_optional(&state.pg).await {
+    match sqlx::query("SELECT w.*, c.name AS conn_name FROM wal_alert_schedules w LEFT JOIN connections c ON w.connection_id = c.id WHERE w.id = $1")
+        .bind(&id).fetch_optional(&state.pg).await {
         Ok(Some(r)) => Json(row_to_wal(&r)).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{e}") }))).into_response(),
@@ -231,13 +234,37 @@ pub async fn evaluate_wal_schedule(state: &AppState, id: &str, force_send: bool)
 
     if force_send || !critical.is_empty() {
         if let Some(ch) = s.channel_ids.as_deref().filter(|c| !c.trim().is_empty()) {
-            let lines: Vec<String> = critical
+            let now_wib = (chrono::Utc::now() + chrono::Duration::hours(7)).format("%Y-%m-%d %H:%M:%S WIB").to_string();
+            let header = if force_send && critical.is_empty() {
+                "🧪 [TEST NOTIFICATION] WAL Replication Status"
+            } else if !critical.is_empty() {
+                "🚨 [ALERT] PostgreSQL WAL Replication Slot Threshold Exceeded!"
+            } else {
+                "ℹ️ [STATUS] PostgreSQL WAL Replication Status"
+            };
+            let target_slots: Vec<&Value> = if critical.is_empty() { slots.iter().collect() } else { critical.clone() };
+            let lines: Vec<String> = target_slots
                 .iter()
-                .map(|sl| format!("• {} ({}) = {}", sl["slot_name"].as_str().unwrap_or(""), sl["connection_name"].as_str().unwrap_or(""), sl["wal_retained"].as_str().unwrap_or("0")))
+                .map(|sl| {
+                    let st_txt = if sl["active"].as_bool().unwrap_or(false) { "ACTIVE" } else { "INACTIVE" };
+                    format!(
+                        "• {} ({}) — {} [{}]",
+                        sl["slot_name"].as_str().unwrap_or(""),
+                        sl["connection_name"].as_str().unwrap_or(""),
+                        sl["wal_retained"].as_str().unwrap_or("0"),
+                        st_txt
+                    )
+                })
                 .collect();
-            let summary = if lines.is_empty() { "Test WAL Alert (0 critical slots)".into() } else { lines.join("\n") };
-            let html = format!("<b>⚠️ WAL Replication Alert: {}</b>\n<pre>{}</pre>", s.name, summary);
-            let md = format!("**⚠️ WAL Replication Alert: {}**\n```{}```", s.name, summary);
+            let body_txt = if lines.is_empty() { "No replication slots found.".to_string() } else { lines.join("\n") };
+            let html = format!(
+                "<b>{header}</b>\nRule: <code>{}</code> | Threshold: <b>{} MB</b>\nTime: {now_wib} | Total Slots: {}\n<pre>{body_txt}</pre>",
+                s.name, s.threshold_mb, slots.len()
+            );
+            let md = format!(
+                "**{header}**\nRule: `{}` | Threshold: **{} MB**\nTime: {now_wib} | Total Slots: {}\n```\n{body_txt}\n```",
+                s.name, s.threshold_mb, slots.len()
+            );
             let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &md).await;
         }
         let _ = sqlx::query("UPDATE wal_alert_schedules SET last_run=CURRENT_TIMESTAMP, last_alert_time=CURRENT_TIMESTAMP, last_status='ALERT_SENT' WHERE id=$1")

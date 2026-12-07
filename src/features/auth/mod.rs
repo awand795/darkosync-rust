@@ -5,7 +5,7 @@ pub mod apps;
 pub mod handlers;
 pub mod verification;
 
-pub use verification::{execute_verify_email_for_token, forgot_password, reset_password, verify_otp, VerifyEmailQuery};
+pub use verification::{execute_verify_email_for_token, forgot_password, resend_verification_post, reset_password, verify_otp, VerifyEmailQuery};
 
 pub fn router() -> Router<AppState> {
     Router::new()

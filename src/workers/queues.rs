@@ -179,13 +179,47 @@ pub(super) async fn telegram_queue_loop(state: AppState) {
             if tok.is_empty() || cid.is_empty() {
                 continue;
             }
-            if let SendOutcome::RetryableFailure(err) =
-                send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, tok, cid, msg, 5).await
-            {
-                schedule_telegram_retry_or_dlq(&state.pg, &state.redis, task, &err).await;
+            match send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, tok, cid, msg, 5).await {
+                SendOutcome::Success => {
+                    record_tg_worker_log(&state.pg, &task, "BERHASIL", "Sent via worker").await;
+                }
+                SendOutcome::RetryableFailure(err) => {
+                    schedule_telegram_retry_or_dlq(&state.pg, &state.redis, task, &err).await;
+                }
+                SendOutcome::PermanentFailure(err) => {
+                    record_tg_worker_log(&state.pg, &task, "GAGAL", &err).await;
+                }
             }
         }
     }
+}
+
+async fn record_tg_worker_log(pg: &sqlx::PgPool, task: &Value, status: &str, details: &str) {
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO telegram_logs (
+            id, execution_id, schedule_id, schedule_name, bot_id, bot_name,
+            trigger_type, total_rows, messages_sent, messages_failed, status,
+            details, recipient_name, recipient_phone, message_text
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11,$12,$13,$14)
+        "#,
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(task["executionId"].as_str().unwrap_or(""))
+    .bind(task["scheduleId"].as_str())
+    .bind(task["scheduleName"].as_str().unwrap_or("Worker"))
+    .bind(task["botId"].as_str().unwrap_or(""))
+    .bind(task["botName"].as_str().unwrap_or(""))
+    .bind(task["triggerType"].as_str().unwrap_or("QUEUE_WORKER"))
+    .bind(if status == "BERHASIL" { 1i32 } else { 0i32 })
+    .bind(if status == "BERHASIL" { 0i32 } else { 1i32 })
+    .bind(status)
+    .bind(details)
+    .bind(task["recipientName"].as_str().unwrap_or(""))
+    .bind(task["recipientPhone"].as_str().unwrap_or(""))
+    .bind(task["message"].as_str().unwrap_or(""))
+    .execute(pg)
+    .await;
 }
 
 pub(super) async fn telegram_retry_loop(state: AppState) {
@@ -212,10 +246,16 @@ pub(super) async fn telegram_retry_loop(state: AppState) {
                 let tok = task["botToken"].as_str().unwrap_or("");
                 let cid = task["chatId"].as_str().unwrap_or("");
                 let msg = task["message"].as_str().unwrap_or("");
-                if let SendOutcome::RetryableFailure(err) =
-                    send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, tok, cid, msg, 3).await
-                {
-                    schedule_telegram_retry_or_dlq(&state.pg, &state.redis, task, &err).await;
+                match send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, tok, cid, msg, 3).await {
+                    SendOutcome::Success => {
+                        record_tg_worker_log(&state.pg, &task, "BERHASIL", "Sent via retry worker").await;
+                    }
+                    SendOutcome::RetryableFailure(err) => {
+                        schedule_telegram_retry_or_dlq(&state.pg, &state.redis, task, &err).await;
+                    }
+                    SendOutcome::PermanentFailure(err) => {
+                        record_tg_worker_log(&state.pg, &task, "GAGAL", &err).await;
+                    }
                 }
             }
         }

@@ -140,7 +140,7 @@ pub(super) async fn telegram_watcher_loop(state: AppState) {
 }
 
 pub(super) async fn pg_listen_notify_watcher_loop(state: AppState) {
-    let mut spawned: HashSet<String> = HashSet::new();
+    let spawned = std::sync::Arc::new(tokio::sync::Mutex::new(HashSet::<String>::new()));
     loop {
         let rows = sqlx::query("SELECT id FROM telegram_watchers WHERE is_active = TRUE AND watcher_type = 'PG_LISTEN_NOTIFY'")
             .fetch_all(&state.pg)
@@ -148,24 +148,35 @@ pub(super) async fn pg_listen_notify_watcher_loop(state: AppState) {
             .unwrap_or_default();
         for r in rows {
             let wid: String = r.try_get("id").unwrap_or_default();
-            if spawned.insert(wid.clone()) {
-                tokio::spawn(run_single_pg_listener(state.clone(), wid));
+            let mut guard = spawned.lock().await;
+            if guard.insert(wid.clone()) {
+                tokio::spawn(run_single_pg_listener(state.clone(), wid, spawned.clone()));
             }
         }
         tokio::time::sleep(std::time::Duration::from_secs(15)).await;
     }
 }
 
-async fn run_single_pg_listener(state: AppState, wid: String) {
+async fn run_single_pg_listener(
+    state: AppState,
+    wid: String,
+    spawned: std::sync::Arc<tokio::sync::Mutex<HashSet<String>>>,
+) {
     loop {
-        let Ok(Some(row)) = sqlx::query("SELECT * FROM telegram_watchers WHERE id = $1").bind(&wid).fetch_optional(&state.pg).await else {
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            continue;
+        let row_opt = sqlx::query("SELECT * FROM telegram_watchers WHERE id = $1")
+            .bind(&wid)
+            .fetch_optional(&state.pg)
+            .await
+            .ok()
+            .flatten();
+        let Some(row) = row_opt else {
+            spawned.lock().await.remove(&wid);
+            return;
         };
         let w = row_to_watcher(&row);
         if !w.active || !w.watcher_type.eq_ignore_ascii_case("PG_LISTEN_NOTIFY") {
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            continue;
+            spawned.lock().await.remove(&wid);
+            return;
         }
         let cid = w.connection_id.as_deref().unwrap_or("");
         let channel = w.pg_channel_name.as_deref().unwrap_or("").trim().to_string();

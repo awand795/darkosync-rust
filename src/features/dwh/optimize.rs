@@ -5,7 +5,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
 use std::str::FromStr;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+static OPTIMIZE_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+fn optimize_locks() -> &'static Mutex<HashSet<String>> {
+    OPTIMIZE_LOCKS.get_or_init(|| Mutex::new(HashSet::new()))
+}
 use uuid::Uuid;
 
 use crate::features::AppState;
@@ -132,6 +139,9 @@ pub(super) async fn create_optimize_schedule(State(state): State<AppState>, Json
 
 pub(super) async fn update_optimize_schedule(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<OptimizeScheduleDto>) -> impl IntoResponse {
     let norm = normalize_6_cron(&body.cron_expression);
+    if cron::Schedule::from_str(&norm).is_err() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid cron expression" }))).into_response();
+    }
     match sqlx::query(
         r#"
         UPDATE clickhouse_optimize_schedules SET
@@ -177,15 +187,32 @@ pub(super) async fn delete_optimize_schedule(State(state): State<AppState>, Path
 }
 
 pub async fn run_clickhouse_optimize(state: AppState, id: String) {
+    {
+        let mut locks = optimize_locks().lock().unwrap();
+        if !locks.insert(id.clone()) {
+            return;
+        }
+    }
+    struct LockGuard(String);
+    impl Drop for LockGuard {
+        fn drop(&mut self) {
+            optimize_locks().lock().unwrap().remove(&self.0);
+        }
+    }
+    let _guard = LockGuard(id.clone());
+
     let Ok(Some(r)) = sqlx::query("SELECT * FROM clickhouse_optimize_schedules WHERE id = $1").bind(&id).fetch_optional(&state.pg).await else {
         return;
     };
     let s = row_to_optimize(&r);
-    let _ = sqlx::query("UPDATE clickhouse_optimize_schedules SET last_status='RUNNING', last_run=CURRENT_TIMESTAMP WHERE id=$1").bind(&id).execute(&state.pg).await;
+    let _ = sqlx::query("UPDATE clickhouse_optimize_schedules SET last_status='RUNNING', last_summary='Scanning ReplacingMergeTree tables...', last_run=CURRENT_TIMESTAMP WHERE id=$1")
+        .bind(&id)
+        .execute(&state.pg)
+        .await;
     let started = Instant::now();
     let cid = match s.connection_id.as_deref().filter(|c| !c.trim().is_empty()) {
         Some(c) => c.to_string(),
-        None => sqlx::query_scalar::<_, String>("SELECT id FROM connections WHERE LOWER(type)='clickhouse' LIMIT 1")
+        None => sqlx::query_scalar::<_, String>("SELECT id FROM connections WHERE LOWER(db_type)='clickhouse' LIMIT 1")
             .fetch_optional(&state.pg)
             .await
             .ok()
@@ -196,34 +223,86 @@ pub async fn run_clickhouse_optimize(state: AppState, id: String) {
         let _ = sqlx::query("UPDATE clickhouse_optimize_schedules SET last_status='FAILED', last_summary='ClickHouse connection not found' WHERE id=$1").bind(&id).execute(&state.pg).await;
         return;
     };
+    let db_clean = s.database_name.replace('`', "");
     let q = format!(
-        "SELECT name FROM system.tables WHERE database = '{}' AND engine LIKE '%ReplacingMergeTree%' ORDER BY total_bytes DESC",
-        s.database_name.replace('\'', "''")
+        "SELECT name, toUInt64(coalesce(total_bytes, 0)) AS tb FROM system.tables WHERE database = '{}' AND engine LIKE '%ReplacingMergeTree%' ORDER BY total_bytes DESC",
+        db_clean.replace('\'', "''")
     );
     let Ok(val) = db_drivers::clickhouse_query_json(&spec, &state.ssh, &q).await else {
         let _ = sqlx::query("UPDATE clickhouse_optimize_schedules SET last_status='FAILED', last_summary='Query system.tables failed' WHERE id=$1").bind(&id).execute(&state.pg).await;
         return;
     };
-    let pat = s.table_pattern.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-    let tables: Vec<String> = val["data"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v["name"].as_str().map(str::to_string))
-                .filter(|t| s.include_cdc_tables || !t.starts_with("cdc_"))
-                .filter(|t| pat.is_empty() || t.to_ascii_lowercase().contains(&pat.replace('%', "")))
-                .collect()
-        })
-        .unwrap_or_default();
+    let pat = s.table_pattern.as_deref().unwrap_or("").trim().to_string();
+    let pat_re = if pat.contains('%') {
+        let escaped = regex::escape(&pat).replace('%', ".*");
+        regex::Regex::new(&format!("(?i)^{escaped}$")).ok()
+    } else {
+        None
+    };
+    let mut tables: Vec<String> = Vec::new();
+    let mut bytes_before: u64 = 0;
+    if let Some(arr) = val["data"].as_array() {
+        for v in arr {
+            let Some(t) = v["name"].as_str() else { continue };
+            if !s.include_cdc_tables && t.starts_with("cdc_") { continue; }
+            let matched = if let Some(ref re) = pat_re {
+                re.is_match(t)
+            } else if pat.is_empty() {
+                true
+            } else {
+                t.to_ascii_lowercase().contains(&pat.to_ascii_lowercase())
+            };
+            if matched {
+                bytes_before += v["tb"].as_u64().or_else(|| v["tb"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
+                tables.push(t.to_string());
+            }
+        }
+    }
     let mut ok_cnt = 0usize;
+    let mut fail_cnt = 0usize;
+    let mut last_err = String::new();
     for t in &tables {
-        if db_drivers::clickhouse_execute_raw(&spec, &state.ssh, &format!("OPTIMIZE TABLE `{}`.`{t}` FINAL", s.database_name)).await.is_ok() {
-            ok_cnt += 1;
+        let t_clean = t.replace('`', "");
+        match db_drivers::clickhouse_execute_raw(&spec, &state.ssh, &format!("OPTIMIZE TABLE `{db_clean}`.`{t_clean}` FINAL")).await {
+            Ok(_) => ok_cnt += 1,
+            Err(e) => {
+                fail_cnt += 1;
+                last_err = e;
+            }
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    let summary = format!("Optimized {ok_cnt}/{} tables in {} ({}s).", tables.len(), s.database_name, started.elapsed().as_secs());
-    let status = if ok_cnt == tables.len() { "SUCCESS" } else { "PARTIAL_ERROR" };
+    let mut bytes_after: u64 = bytes_before;
+    if let Ok(val2) = db_drivers::clickhouse_query_json(&spec, &state.ssh, &q).await {
+        if let Some(arr) = val2["data"].as_array() {
+            let set: HashSet<&str> = tables.iter().map(String::as_str).collect();
+            bytes_after = arr
+                .iter()
+                .filter(|v| v["name"].as_str().map(|n| set.contains(n)).unwrap_or(false))
+                .map(|v| v["tb"].as_u64().or_else(|| v["tb"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0))
+                .sum();
+        }
+    }
+    let freed = bytes_before.saturating_sub(bytes_after);
+    let dur = started.elapsed().as_secs().max(1);
+    let fmt_mb = |b: u64| format!("{:.2} MB", (b as f64) / (1024.0 * 1024.0));
+    let mut summary = format!(
+        "Optimized {ok_cnt}/{} tables in {db_clean} ({dur}s). Size: {} -> {} (Freed {})",
+        tables.len(),
+        fmt_mb(bytes_before),
+        fmt_mb(bytes_after),
+        fmt_mb(freed)
+    );
+    if !last_err.is_empty() {
+        summary.push_str(&format!(" | Last error: {last_err}"));
+    }
+    let status = if ok_cnt == 0 && fail_cnt > 0 {
+        "FAILED"
+    } else if fail_cnt > 0 {
+        "PARTIAL_ERROR"
+    } else {
+        "SUCCESS"
+    };
     let _ = sqlx::query("UPDATE clickhouse_optimize_schedules SET last_status=$2, last_summary=$3 WHERE id=$1")
         .bind(&id)
         .bind(status)
@@ -233,6 +312,9 @@ pub async fn run_clickhouse_optimize(state: AppState, id: String) {
 }
 
 pub(super) async fn run_optimize_schedule_now(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if optimize_locks().lock().unwrap().contains(&id) {
+        return Json(json!({ "status": "already_running", "message": "Optimize schedule is already running." }));
+    }
     tokio::spawn(run_clickhouse_optimize(state, id));
     Json(json!({ "status": "started", "message": "ClickHouse Version Cleanup started in background." }))
 }

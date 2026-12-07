@@ -296,7 +296,7 @@ fn bind_mysql_val<'q>(
     }
 }
 
-fn decode_pg_rows(rows: &[PgRow]) -> (Vec<String>, Vec<Map<String, Value>>) {
+pub fn decode_pg_rows(rows: &[PgRow]) -> (Vec<String>, Vec<Map<String, Value>>) {
     let cols: Vec<String> = rows
         .first()
         .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())

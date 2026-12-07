@@ -59,7 +59,7 @@ impl SshTunnelManager {
         let mut key_path_opt = None;
 
         let forward_spec = format!(
-            "127.0.0.1:{local_port}:{}:{}",
+            "0.0.0.0:{local_port}:{}:{}",
             cfg.remote_host.trim(),
             cfg.remote_port
         );
@@ -67,17 +67,23 @@ impl SshTunnelManager {
         let port_str = cfg.ssh_port.to_string();
 
         let mut args = vec![
+            "-M".to_string(),
+            "0".to_string(),
             "-N".to_string(),
             "-o".to_string(),
             "StrictHostKeyChecking=no".to_string(),
             "-o".to_string(),
             "UserKnownHostsFile=/dev/null".to_string(),
             "-o".to_string(),
+            "ServerAliveInterval=15".to_string(),
+            "-o".to_string(),
+            "ServerAliveCountMax=3".to_string(),
+            "-o".to_string(),
             "ExitOnForwardFailure=yes".to_string(),
             "-o".to_string(),
-            "ServerAliveInterval=30".to_string(),
+            "ConnectTimeout=10".to_string(),
             "-o".to_string(),
-            "ConnectTimeout=8".to_string(),
+            "TCPKeepAlive=yes".to_string(),
             "-p".to_string(),
             port_str,
             "-L".to_string(),
@@ -106,25 +112,27 @@ impl SshTunnelManager {
             args.push(target);
             key_path_opt = Some(key_path);
 
-            Command::new("ssh")
+            Command::new("autossh")
+                .env("AUTOSSH_GATETIME", "0")
                 .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| format!("Gagal menjalankan ssh: {e}"))?
+                .map_err(|e| format!("Gagal menjalankan autossh: {e}"))?
         } else {
             args.push(target);
             Command::new("sshpass")
+                .env("AUTOSSH_GATETIME", "0")
                 .arg("-p")
                 .arg(&cfg.ssh_password)
-                .arg("ssh")
+                .arg("autossh")
                 .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| format!("Gagal menjalankan sshpass/ssh: {e}"))?
+                .map_err(|e| format!("Gagal menjalankan sshpass/autossh: {e}"))?
         };
 
         let mut active = ActiveTunnel {

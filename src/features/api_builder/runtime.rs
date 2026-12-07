@@ -486,6 +486,57 @@ pub(super) async fn execute_endpoint_pipeline(
         }
     }
 
+    // 8a. Parameter schema validation from ep.parameters
+    if let Some(param_defs) = ep.parameters.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(Value::Array(defs)) = serde_json::from_str::<Value>(param_defs) {
+            for def in defs {
+                let pname = def["name"].as_str().unwrap_or("").trim();
+                if pname.is_empty() { continue; }
+                let reqd = def["required"].as_bool().unwrap_or(false);
+                let val_opt = all_params.get(pname);
+                let is_missing = match val_opt {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(s)) => s.trim().is_empty(),
+                    _ => false,
+                };
+                if reqd && is_missing {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Validation Error", "message": format!("Parameter '{pname}' wajib diisi.") }))).into_response();
+                }
+                if !is_missing {
+                    if let Some(v) = val_opt {
+                        let ptype = def["type"].as_str().unwrap_or("").to_ascii_lowercase();
+                        if (ptype == "integer" || ptype == "int") && v.as_i64().is_none() && v.as_str().and_then(|s| s.parse::<i64>().ok()).is_none() {
+                            return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Validation Error", "message": format!("Parameter '{pname}' harus berupa integer.") }))).into_response();
+                        }
+                        if (ptype == "number" || ptype == "float" || ptype == "decimal") && v.as_f64().is_none() && v.as_str().and_then(|s| s.parse::<f64>().ok()).is_none() {
+                            return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Validation Error", "message": format!("Parameter '{pname}' harus berupa angka.") }))).into_response();
+                        }
+                        if let Some(pat) = def["regex"].as_str().filter(|s| !s.is_empty()) {
+                            if let Ok(re) = Regex::new(pat) {
+                                let s = match v { Value::String(x) => x.clone(), other => other.to_string() };
+                                if !re.is_match(&s) {
+                                    return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Validation Error", "message": format!("Parameter '{pname}' tidak sesuai format.") }))).into_response();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 8b. VERIFY_EMAIL / RESEND_VERIFICATION authAction dispatch
+    if ep.auth_action.eq_ignore_ascii_case("VERIFY_EMAIL") {
+        let tok = all_params.get("token").and_then(|v| v.as_str()).unwrap_or("");
+        return crate::features::auth::execute_verify_email_for_token(state, tok, Some(&ep.id)).await.into_response();
+    }
+    if ep.auth_action.eq_ignore_ascii_case("RESEND_VERIFICATION") {
+        return crate::features::auth::resend_verification_post(
+            State(state.clone()),
+            Json(json!({ "email": all_params.get("email").cloned().unwrap_or(Value::Null), "endpointId": ep.id })),
+        ).await.into_response();
+    }
+
     // 8. REGISTER / RESET_PASSWORD BCrypt hashing + Verification Token + Real SMTP
     let mut generated_verify_token: Option<String> = None;
     if ep.auth_action.eq_ignore_ascii_case("REGISTER")
@@ -568,6 +619,31 @@ pub(super) async fn execute_endpoint_pipeline(
                 })),
             )
                 .into_response();
+        }
+
+        if ep.enable_email_verification {
+            let st_col = ep.verification_status_column.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("is_verified");
+            let is_ver = user_row.get(st_col)
+                .or_else(|| user_row.get("is_verified"))
+                .or_else(|| user_row.get("email_verifikasi"))
+                .map(|v| match v {
+                    Value::Bool(b) => *b,
+                    Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                    Value::String(s) => s.eq_ignore_ascii_case("true") || s == "1" || s.eq_ignore_ascii_case("y"),
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if !is_ver {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "success": false,
+                        "error": "Forbidden",
+                        "message": "Email belum diverifikasi. Silakan periksa inbox Anda."
+                    })),
+                )
+                    .into_response();
+            }
         }
 
         for secret_k in ["password_hash", "password", "passwordHash", "passwd"] {

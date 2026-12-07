@@ -598,7 +598,7 @@ async fn data_sync(State(state): State<AppState>, Json(body): Json<Value>) -> im
         );
     }
 
-    match run_compare_internal(&state, &body, Some((3000, 0))).await {
+    match run_compare_internal(&state, &body, None).await {
         Ok((out, _, tgt_spec)) => {
             let (stmts, ins, upd, del) =
                 match export::build_sync_statements(&tgt_spec, table_name, &pks, &out) {

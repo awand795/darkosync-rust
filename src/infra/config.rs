@@ -31,12 +31,40 @@ impl AppConfig {
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(8081);
 
-        let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| {
-            "postgres://postgres:rustlocal@127.0.0.1:5433/darkosync_rust".to_string()
-        });
+        let database_url = env::var("DATABASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if let Some(db_host) = env::var("DB_HOST").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    let db_port = env::var("DB_PORT").unwrap_or_else(|_| "5432".into());
+                    let db_name = env::var("DB_NAME").unwrap_or_else(|_| "data_setting_sync".into());
+                    let db_user = env::var("DB_USER").unwrap_or_else(|_| "postgres".into());
+                    let db_pass = env::var("DB_PASSWORD").unwrap_or_default();
+                    let eu = urlencoding::encode(&db_user);
+                    let ep = urlencoding::encode(&db_pass);
+                    format!("postgres://{eu}:{ep}@{db_host}:{db_port}/{db_name}")
+                } else {
+                    "postgres://postgres:rustlocal@127.0.0.1:5433/darkosync_rust".to_string()
+                }
+            });
 
         let redis_url = env::var("REDIS_URL")
-            .unwrap_or_else(|_| "redis://127.0.0.1:6380".to_string());
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if let Some(r_host) = env::var("REDIS_HOST").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    let r_port = env::var("REDIS_PORT").unwrap_or_else(|_| "6379".into());
+                    let r_pass = env::var("REDIS_PASSWORD").unwrap_or_default();
+                    if r_pass.is_empty() {
+                        format!("redis://{r_host}:{r_port}")
+                    } else {
+                        let ep = urlencoding::encode(&r_pass);
+                        format!("redis://:{ep}@{r_host}:{r_port}")
+                    }
+                } else {
+                    "redis://127.0.0.1:6380".to_string()
+                }
+            });
 
         let scheduling_enabled = env::var("APP_SCHEDULING_ENABLED")
             .map(|v| v.eq_ignore_ascii_case("true"))

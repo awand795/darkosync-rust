@@ -134,7 +134,8 @@ pub(super) async fn send_manual(State(state): State<AppState>, Json(body): Json<
         schedule_name: Some("Manual Send".into()),
         trigger_type: "MANUAL".into(),
     };
-    match execute_send_job(&state.pg, &state.http, &state.ssh, &state.tg_rate_limiter, Some(&state.redis), req).await {
+    let rc = if state.config.scheduling_enabled { Some(&state.redis) } else { None };
+    match execute_send_job(&state.pg, &state.http, &state.ssh, &state.tg_rate_limiter, rc, req).await {
         Ok(res) => Json(res).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "message": e }))).into_response(),
     }
@@ -294,7 +295,8 @@ pub async fn run_telegram_schedule_now(state: &AppState, id: &str) -> Result<Val
         schedule_name: Some(s.name.clone()),
         trigger_type: "SCHEDULER".into(),
     };
-    let res = execute_send_job(&state.pg, &state.http, &state.ssh, &state.tg_rate_limiter, Some(&state.redis), req).await;
+    let rc = if state.config.scheduling_enabled { Some(&state.redis) } else { None };
+    let res = execute_send_job(&state.pg, &state.http, &state.ssh, &state.tg_rate_limiter, rc, req).await;
     let (st_str, msg_str) = match &res {
         Ok(v) => (v["status"].as_str().unwrap_or("BERHASIL").to_string(), "Executed".to_string()),
         Err(e) => ("GAGAL".to_string(), e.clone()),

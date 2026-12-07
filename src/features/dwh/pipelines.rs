@@ -14,7 +14,7 @@ use std::convert::Infallible;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use super::deploy::{register_connector, send_sse};
+use super::deploy::{deploy_single_source_pipeline, register_connector, send_sse};
 use super::kafka_client::{get_consumer_group_lag, peek_topic_last_records};
 use crate::features::AppState;
 use crate::infra::db_drivers;
@@ -122,6 +122,41 @@ pub(super) async fn connector_action(
 
 pub(super) async fn delete_connector(State(state): State<AppState>, Path(name): Path<String>) -> impl IntoResponse {
     let base = state.config.debezium_base_url.trim_end_matches('/');
+    if let Ok(resp) = state.http.get(format!("{base}/connectors/{name}/config")).send().await {
+        if let Ok(cfg) = resp.json::<Value>().await {
+            let slot = cfg["slot.name"].as_str().unwrap_or("").trim().to_string();
+            let pub_name = cfg["publication.name"].as_str().unwrap_or("").trim().to_string();
+            let db_host = cfg["database.hostname"].as_str().unwrap_or("");
+            let db_name = cfg["database.dbname"].as_str().unwrap_or("");
+            if !slot.is_empty() && !db_host.is_empty() && !db_name.is_empty() {
+                if let Ok(Some(cid)) = sqlx::query_scalar::<_, String>(
+                    "SELECT id FROM connections WHERE host = $1 AND database_name = $2 LIMIT 1",
+                )
+                .bind(db_host)
+                .bind(db_name)
+                .fetch_optional(&state.pg)
+                .await
+                {
+                    if let Ok(spec) = db_drivers::load_conn_spec_by_id(&state.pg, &cid).await {
+                        let _ = db_drivers::execute_statement(
+                            &spec,
+                            &state.ssh,
+                            &format!("SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = '{}' AND active_pid IS NOT NULL", slot.replace('\'', "''")),
+                        ).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        let _ = db_drivers::execute_statement(
+                            &spec,
+                            &state.ssh,
+                            &format!("SELECT pg_drop_replication_slot('{}')", slot.replace('\'', "''")),
+                        ).await;
+                        if !pub_name.is_empty() {
+                            let _ = db_drivers::execute_statement(&spec, &state.ssh, &format!("DROP PUBLICATION IF EXISTS {pub_name}")).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let _ = state.http.delete(format!("{base}/connectors/{name}")).send().await;
     Json(json!({ "status": "deleted" }))
 }
@@ -168,20 +203,22 @@ pub(super) async fn get_pipeline_sources(State(state): State<AppState>, Path(dep
         .unwrap_or_default();
     let active_set: HashSet<String> = sids_csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
 
-    let conns = sqlx::query("SELECT id, name, type, database_name FROM connections").fetch_all(&state.pg).await.unwrap_or_default();
+    let conns = sqlx::query("SELECT id, name, db_type, database_name, is_dwh_source FROM connections").fetch_all(&state.pg).await.unwrap_or_default();
     let mut active_sources = Vec::new();
     let mut available_sources = Vec::new();
     for c in &conns {
         let cid: String = c.try_get("id").unwrap_or_default();
+        let db_type: String = c.try_get("db_type").unwrap_or_default();
+        let is_dwh: bool = c.try_get("is_dwh_source").unwrap_or(false);
         let item = json!({
             "id": cid,
             "name": c.try_get::<String, _>("name").unwrap_or_default(),
-            "type": c.try_get::<String, _>("type").unwrap_or_default(),
+            "type": db_type,
             "database": c.try_get::<String, _>("database_name").unwrap_or_default(),
         });
         if active_set.contains(&cid) {
             active_sources.push(item);
-        } else if item["type"].as_str().unwrap_or("").eq_ignore_ascii_case("postgresql") {
+        } else if !db_type.eq_ignore_ascii_case("clickhouse") && (is_dwh || db_type.eq_ignore_ascii_case("postgresql")) {
             available_sources.push(item);
         }
     }
@@ -209,11 +246,22 @@ pub(super) async fn add_source_to_pipeline(
         };
         send_sse(&tx, format!("Adding {} source connection(s) to pipeline {deploy_id}...", ids.len()));
         if let Ok(Some(r)) = sqlx::query("SELECT * FROM data_warehouse_pipelines WHERE deploy_id = $1").bind(&deploy_id).fetch_optional(&state.pg).await {
+            let query: String = r.try_get::<Option<String>, _>("query").ok().flatten().unwrap_or_default();
+            let target_table: String = r.try_get::<Option<String>, _>("target_table").ok().flatten().unwrap_or_default();
+            let ch_db: String = r.try_get::<Option<String>, _>("target_database").ok().flatten().unwrap_or_else(|| "default".into());
+            let tgt_id: String = r.try_get::<Option<String>, _>("target_connection_id").ok().flatten().unwrap_or_default();
             let existing: String = r.try_get::<Option<String>, _>("source_connection_ids").ok().flatten().unwrap_or_default();
             let mut merged: HashSet<String> = existing.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
             for id in &ids { merged.insert(id.clone()); }
             let csv = merged.into_iter().collect::<Vec<_>>().join(",");
             let _ = sqlx::query("UPDATE data_warehouse_pipelines SET source_connection_ids=$2 WHERE deploy_id=$1").bind(&deploy_id).bind(&csv).execute(&state.pg).await;
+            if let Ok(tgt) = db_drivers::load_conn_spec_by_id(&state.pg, &tgt_id).await {
+                for id in &ids {
+                    if let Ok(src) = db_drivers::load_conn_spec_by_id(&state.pg, id).await {
+                        let _ = deploy_single_source_pipeline(&state, &src, &tgt, &query, &target_table, &ch_db, &deploy_id, &csv, &[], &tx).await;
+                    }
+                }
+            }
             send_sse(&tx, "✅ All selected source database(s) added to pipeline.");
         } else {
             send_sse(&tx, "ERROR: Pipeline metadata not found");
@@ -245,6 +293,12 @@ pub(super) async fn peek_topic(State(state): State<AppState>, Path(name): Path<S
         if let Ok(cfg) = resp.json::<Value>().await {
             if let Some(t) = cfg["topics"].as_str().and_then(|s| s.split(',').next()).map(str::trim).filter(|s| !s.is_empty()) {
                 target_topic = t.to_string();
+            } else if let (Some(repl), Some(first_tbl)) = (
+                cfg["transforms.route.replacement"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+                cfg["table.include.list"].as_str().and_then(|s| s.split(',').find(|x| !x.trim().is_empty() && !x.contains("_dbz_heartbeat"))),
+            ) {
+                let (sc, tb) = first_tbl.trim().split_once('.').unwrap_or(("public", first_tbl.trim()));
+                target_topic = repl.replace("$2", sc).replace("$3", tb);
             } else if let Some(tp) = cfg["topic.prefix"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 target_topic = tp.to_string();
             }

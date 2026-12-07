@@ -616,6 +616,32 @@ pub async fn list_indexes(
                 })
                 .collect())
         }
+        "sqlserver" | "mssql" => {
+            let mut client = connect_mssql(spec, ssh_mgr).await?;
+            let q = format!(
+                "SELECT i.name AS index_name, COL_NAME(ic.object_id, ic.column_id) AS column_name, \
+                 CASE WHEN i.is_unique = 1 THEN CAST(0 AS BIT) ELSE CAST(1 AS BIT) END AS non_unique \
+                 FROM sys.indexes i \
+                 JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id \
+                 JOIN sys.tables t ON i.object_id = t.object_id \
+                 JOIN sys.schemas s ON t.schema_id = s.schema_id \
+                 WHERE s.name = '{}' AND t.name = '{}' AND i.name IS NOT NULL",
+                eff_schema.replace('\'', "''"),
+                eff_table.replace('\'', "''")
+            );
+            let stream = client.query(&q, &[]).await.map_err(|e| format!("{e}"))?;
+            let rows = stream.into_first_result().await.map_err(|e| format!("{e}"))?;
+            Ok(rows
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "indexName": r.get::<&str, _>(0).unwrap_or_default(),
+                        "columnName": r.get::<&str, _>(1).unwrap_or_default(),
+                        "nonUnique": r.get::<bool, _>(2).unwrap_or(true)
+                    })
+                })
+                .collect())
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -691,6 +717,35 @@ pub async fn list_foreign_keys(
                 })
                 .collect())
         }
+        "sqlserver" | "mssql" => {
+            let mut client = connect_mssql(spec, ssh_mgr).await?;
+            let q = format!(
+                "SELECT fk.name AS fk_name, OBJECT_NAME(fkc.referenced_object_id) AS pk_table, \
+                 COL_NAME(fkc.referenced_object_id, fkc.referenced_column_id) AS pk_column, \
+                 COL_NAME(fkc.parent_object_id, fkc.parent_column_id) AS fk_column \
+                 FROM sys.foreign_keys fk \
+                 JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id \
+                 JOIN sys.tables t ON fk.parent_object_id = t.object_id \
+                 JOIN sys.schemas s ON t.schema_id = s.schema_id \
+                 WHERE s.name = '{}' AND t.name = '{}'",
+                eff_schema.replace('\'', "''"),
+                eff_table.replace('\'', "''")
+            );
+            let stream = client.query(&q, &[]).await.map_err(|e| format!("{e}"))?;
+            let rows = stream.into_first_result().await.map_err(|e| format!("{e}"))?;
+            Ok(rows
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "fkName": r.get::<&str, _>(0).unwrap_or_default(),
+                        "pkName": "PRIMARY",
+                        "pkTable": r.get::<&str, _>(1).unwrap_or_default(),
+                        "pkColumn": r.get::<&str, _>(2).unwrap_or_default(),
+                        "fkColumn": r.get::<&str, _>(3).unwrap_or_default()
+                    })
+                })
+                .collect())
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -702,11 +757,43 @@ pub async fn get_table_ddl(
     table: &str,
 ) -> Result<String, String> {
     let (eff_schema, eff_table) = split_schema_table(spec, schema, table);
-    if normalized_driver(&spec.db_type) == "clickhouse" {
+    let drv = normalized_driver(&spec.db_type);
+    if drv == "clickhouse" {
         let q = format!("SHOW CREATE TABLE `{}`.`{}`", eff_schema.replace('`', ""), eff_table.replace('`', ""));
         if let Ok(val) = clickhouse_query_json(spec, ssh_mgr, &q).await {
             if let Some(stmt) = val["data"][0]["statement"].as_str() {
                 return Ok(stmt.to_string());
+            }
+        }
+    } else if drv == "mysql" || drv == "mariadb" {
+        if let Ok(pool) = connect_mysql(spec, ssh_mgr).await {
+            let q = format!("SHOW CREATE TABLE `{}`.`{}`", eff_schema.replace('`', ""), eff_table.replace('`', ""));
+            if let Ok(row) = sqlx::query(&q).fetch_one(&pool).await {
+                if let Ok(ddl) = row.try_get::<String, _>(1) {
+                    return Ok(ddl);
+                }
+            }
+        }
+    } else if drv == "postgresql" {
+        if let Ok(pool) = connect_pg(spec, ssh_mgr).await {
+            let rel = format!("\"{}\".\"{}\"", eff_schema.replace('"', ""), eff_table.replace('"', ""));
+            if let Ok(Some(rk)) = sqlx::query_scalar::<_, String>(
+                "SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE n.nspname = $1 AND c.relname = $2 LIMIT 1",
+            )
+            .bind(&eff_schema)
+            .bind(&eff_table)
+            .fetch_optional(&pool)
+            .await
+            {
+                if rk == "v" || rk == "m" {
+                    if let Ok(vdef) = sqlx::query_scalar::<_, String>(&format!("SELECT pg_get_viewdef('{rel}'::regclass, true)"))
+                        .fetch_one(&pool)
+                        .await
+                    {
+                        let kind = if rk == "m" { "MATERIALIZED VIEW" } else { "VIEW" };
+                        return Ok(format!("CREATE OR REPLACE {kind} {eff_schema}.{eff_table} AS\n{vdef};"));
+                    }
+                }
             }
         }
     }
@@ -742,14 +829,56 @@ pub async fn get_table_stats(
     stats.push(json!({ "name": "object_type", "value": "TABLE" }));
     stats.push(json!({ "name": "storage_note", "value": format!("{} ({}.{})", spec.db_type, eff_schema, eff_table) }));
 
-    if normalized_driver(&spec.db_type) == "postgresql" {
+    let drv = normalized_driver(&spec.db_type);
+    if drv == "postgresql" {
         if let Ok(pool) = connect_pg(spec, ssh_mgr).await {
             let rel = format!("\"{}\".\"{}\"", eff_schema.replace('"', ""), eff_table.replace('"', ""));
-            if let Ok(sz) = sqlx::query_scalar::<_, String>(&format!("SELECT pg_size_pretty(pg_total_relation_size('{rel}'::regclass))"))
-                .fetch_one(&pool)
-                .await
+            if let Ok(r) = sqlx::query(&format!(
+                "SELECT pg_size_pretty(pg_total_relation_size('{rel}'::regclass)) AS total_sz, \
+                 pg_size_pretty(pg_relation_size('{rel}'::regclass)) AS data_sz, \
+                 pg_size_pretty(pg_indexes_size('{rel}'::regclass)) AS idx_sz"
+            ))
+            .fetch_one(&pool)
+            .await
             {
-                stats.push(json!({ "name": "total_size", "value": sz }));
+                if let Ok(v) = r.try_get::<String, _>("total_sz") { stats.push(json!({ "name": "total_size", "value": v })); }
+                if let Ok(v) = r.try_get::<String, _>("data_sz") { stats.push(json!({ "name": "data_size", "value": v })); }
+                if let Ok(v) = r.try_get::<String, _>("idx_sz") { stats.push(json!({ "name": "index_size", "value": v })); }
+            }
+            if let Ok(Some(st)) = sqlx::query(
+                "SELECT n_live_tup::text AS live_rows, n_dead_tup::text AS dead_rows, seq_scan::text AS seq_scans, idx_scan::text AS idx_scans, \
+                 COALESCE(last_vacuum::text, '') AS last_vac, COALESCE(last_analyze::text, '') AS last_ana \
+                 FROM pg_stat_user_tables WHERE schemaname = $1 AND relname = $2",
+            )
+            .bind(&eff_schema)
+            .bind(&eff_table)
+            .fetch_optional(&pool)
+            .await
+            {
+                if let Ok(v) = st.try_get::<String, _>("live_rows") { stats.push(json!({ "name": "live_rows", "value": v })); }
+                if let Ok(v) = st.try_get::<String, _>("dead_rows") { stats.push(json!({ "name": "dead_rows_bloat", "value": v })); }
+                if let Ok(v) = st.try_get::<String, _>("seq_scans") { stats.push(json!({ "name": "sequential_scans", "value": v })); }
+                if let Ok(v) = st.try_get::<String, _>("idx_scans") { stats.push(json!({ "name": "index_scans", "value": v })); }
+                if let Ok(v) = st.try_get::<String, _>("last_vac") { if !v.is_empty() { stats.push(json!({ "name": "last_vacuum", "value": v })); } }
+                if let Ok(v) = st.try_get::<String, _>("last_ana") { if !v.is_empty() { stats.push(json!({ "name": "last_analyze", "value": v })); } }
+            }
+        }
+    } else if drv == "mysql" || drv == "mariadb" {
+        if let Ok(pool) = connect_mysql(spec, ssh_mgr).await {
+            if let Ok(Some(r)) = sqlx::query(
+                "SELECT ENGINE, TABLE_ROWS, ROUND((DATA_LENGTH + INDEX_LENGTH)/1024/1024, 2) AS total_mb, \
+                 ROUND(DATA_LENGTH/1024/1024, 2) AS data_mb, ROUND(INDEX_LENGTH/1024/1024, 2) AS idx_mb \
+                 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+            )
+            .bind(&eff_schema)
+            .bind(&eff_table)
+            .fetch_optional(&pool)
+            .await
+            {
+                if let Ok(v) = r.try_get::<Option<String>, _>("ENGINE") { if let Some(s) = v { stats.push(json!({ "name": "engine", "value": s })); } }
+                if let Ok(v) = r.try_get::<Option<i64>, _>("total_mb") { if let Some(n) = v { stats.push(json!({ "name": "total_size", "value": format!("{n} MB") })); } }
+                if let Ok(v) = r.try_get::<Option<i64>, _>("data_mb") { if let Some(n) = v { stats.push(json!({ "name": "data_size", "value": format!("{n} MB") })); } }
+                if let Ok(v) = r.try_get::<Option<i64>, _>("idx_mb") { if let Some(n) = v { stats.push(json!({ "name": "index_size", "value": format!("{n} MB") })); } }
             }
         }
     }

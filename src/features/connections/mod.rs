@@ -318,7 +318,11 @@ async fn update_connection(
             ssh_username = $15,
             ssh_password = CASE WHEN $16 = '' THEN ssh_password ELSE $16 END,
             ssh_key_file = CASE WHEN $17 = '' THEN ssh_key_file ELSE $17 END,
-            read_only = $18,
+            ssh_passphrase = CASE WHEN $18 = '' THEN ssh_passphrase ELSE $18 END,
+            ssl_ca_file = $19,
+            ssl_cert_file = $20,
+            ssl_key_file = $21,
+            read_only = $22,
             updated_at = CURRENT_TIMESTAMP
         WHERE id = $1
         "#,
@@ -340,6 +344,10 @@ async fn update_connection(
     .bind(req.ssh_username.as_deref().unwrap_or(""))
     .bind(req.ssh_password.as_deref().unwrap_or(""))
     .bind(req.ssh_key_file.as_deref().unwrap_or(""))
+    .bind(req.ssh_passphrase.as_deref().unwrap_or(""))
+    .bind(req.ssl_ca_file.as_deref().unwrap_or(""))
+    .bind(req.ssl_cert_file.as_deref().unwrap_or(""))
+    .bind(req.ssl_key_file.as_deref().unwrap_or(""))
     .bind(read_only)
     .execute(&state.pg)
     .await;
@@ -390,7 +398,7 @@ async fn test_connection(
     State(state): State<AppState>,
     Json(req): Json<ConnectionPayload>,
 ) -> impl IntoResponse {
-    let spec = TargetConnSpec {
+    let mut spec = TargetConnSpec {
         id: req.id.clone().unwrap_or_else(|| "test-temp".to_string()),
         db_type: req.db_type.clone(),
         host: req.host.clone(),
@@ -407,6 +415,13 @@ async fn test_connection(
         ssh_password: req.ssh_password.clone().unwrap_or_default(),
         ssh_key_file: req.ssh_key_file.clone().unwrap_or_default(),
     };
+    if let Some(ref cid) = req.id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(stored) = db_drivers::load_conn_spec_by_id(&state.pg, cid).await {
+            if spec.password.trim().is_empty() { spec.password = stored.password; }
+            if spec.ssh_password.trim().is_empty() { spec.ssh_password = stored.ssh_password; }
+            if spec.ssh_key_file.trim().is_empty() { spec.ssh_key_file = stored.ssh_key_file; }
+        }
+    }
 
     match db_drivers::test_connection(&spec, &state.ssh).await {
         Ok(msg) => (

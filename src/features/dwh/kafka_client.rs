@@ -67,7 +67,7 @@ fn read_bytes_nullable<'a>(cur: &mut &'a [u8]) -> Result<Option<&'a [u8]>, Strin
 }
 
 async fn kafka_rpc(addr: &str, api_key: i16, api_version: i16, body: &[u8]) -> Result<Vec<u8>, String> {
-    let mut stream = tokio::time::timeout(Duration::from_millis(1800), TcpStream::connect(addr))
+    let mut stream = tokio::time::timeout(Duration::from_millis(5000), TcpStream::connect(addr))
         .await
         .map_err(|_| format!("Kafka connect timeout: {addr}"))?
         .map_err(|e| format!("Kafka connect error ({addr}): {e}"))?;
@@ -80,7 +80,7 @@ async fn kafka_rpc(addr: &str, api_key: i16, api_version: i16, body: &[u8]) -> R
     frame.extend_from_slice(body);
 
     let len_bytes = (frame.len() as u32).to_be_bytes();
-    tokio::time::timeout(Duration::from_millis(1800), async {
+    tokio::time::timeout(Duration::from_millis(5000), async {
         stream.write_all(&len_bytes).await?;
         stream.write_all(&frame).await?;
         let mut rlen = [0u8; 4];

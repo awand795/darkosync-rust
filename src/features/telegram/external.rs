@@ -170,7 +170,8 @@ async fn execute_external_send_core(state: &AppState, body: &Value) -> impl Into
         schedule_name: Some("External API".into()),
         trigger_type: "EXTERNAL_API".into(),
     };
-    match execute_send_job(&state.pg, &state.http, &state.ssh, &state.tg_rate_limiter, Some(&state.redis), req).await {
+    let rc = if state.config.scheduling_enabled { Some(&state.redis) } else { None };
+    match execute_send_job(&state.pg, &state.http, &state.ssh, &state.tg_rate_limiter, rc, req).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": e }))).into_response(),
     }
@@ -351,11 +352,11 @@ pub(super) async fn ext_connections(State(state): State<AppState>, headers: Head
     if !authenticate_external_token(&state.pg, &headers, q.token.as_deref()).await {
         return unauth_external();
     }
-    let rows = sqlx::query("SELECT id, name, type, host, port, database_name FROM connections ORDER BY name ASC").fetch_all(&state.pg).await.unwrap_or_default();
+    let rows = sqlx::query("SELECT id, name, db_type, host, port, database_name FROM connections ORDER BY name ASC").fetch_all(&state.pg).await.unwrap_or_default();
     let list: Vec<Value> = rows.iter().map(|r| json!({
         "id": r.try_get::<String, _>("id").unwrap_or_default(),
         "name": r.try_get::<String, _>("name").unwrap_or_default(),
-        "type": r.try_get::<String, _>("type").unwrap_or_default(),
+        "type": r.try_get::<String, _>("db_type").unwrap_or_default(),
         "host": r.try_get::<String, _>("host").unwrap_or_default(),
         "port": r.try_get::<i32, _>("port").unwrap_or(0),
         "database": r.try_get::<String, _>("database_name").unwrap_or_default(),

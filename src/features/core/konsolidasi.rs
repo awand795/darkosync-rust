@@ -1,8 +1,8 @@
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
 use serde_json::{json, Value};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{Column, PgPool, Row};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::PgPool;
 use std::time::Duration;
 
 use crate::features::AppState;
@@ -13,16 +13,70 @@ fn erp_basic_auth_header() -> String {
 }
 
 async fn connect_consolidation_pool(state: &AppState) -> Result<PgPool, String> {
-    let base_url = state
-        .config
-        .consolidation_db_url
-        .clone()
-        .unwrap_or_else(|| "postgres://postgres:postgre!PowerData@202608@127.0.0.1:8832/data_konsol".into());
+    let mut url = state.config.consolidation_db_url.clone();
+    let mut user = state.config.consolidation_db_user.clone();
+    let mut pass = state.config.consolidation_db_password.clone();
+
+    if url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        if let Ok(prop) = std::env::var("PROPERTY_SPRING_BOOT") {
+            if let Ok(v) = serde_json::from_str::<Value>(&prop) {
+                if let Some(cfg) = v.get("CONFIGURE_DB_CONSOLIDATION") {
+                    if let Some(u) = cfg.get("URL").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                        url = Some(u.to_string());
+                    }
+                    if let Some(usr) = cfg.get("USER").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                        user = Some(usr.to_string());
+                    }
+                    if let Some(pw) = cfg.get("PASSWORD").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                        pass = Some(pw.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_url = url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("postgres://127.0.0.1:8832/data_konsol");
+    let clean_url = raw_url.strip_prefix("jdbc:").unwrap_or(raw_url);
+    let clean_url = if let Some(rest) = clean_url.strip_prefix("postgresql://") {
+        format!("postgres://{rest}")
+    } else {
+        clean_url.to_string()
+    };
+
+    let without_scheme = clean_url.strip_prefix("postgres://").unwrap_or(&clean_url);
+    let (auth_part, host_db_part) = match without_scheme.rsplit_once('@') {
+        Some((a, h)) => (Some(a), h),
+        None => (None, without_scheme),
+    };
+    let (host_port, db_with_q) = host_db_part.split_once('/').unwrap_or((host_db_part, "data_konsol"));
+    let db_name = db_with_q.split('?').next().unwrap_or("data_konsol");
+    let (host, port_str) = host_port.rsplit_once(':').unwrap_or((host_port, "5432"));
+    let port: u16 = port_str.parse().unwrap_or(8832);
+
+    let mut eff_user = user.unwrap_or_else(|| "postgres".into());
+    let mut eff_pass = pass.unwrap_or_else(|| "postgre!PowerData@202608".into());
+    if let Some(a) = auth_part {
+        if let Some((u, p)) = a.split_once(':') {
+            if !u.is_empty() { eff_user = u.to_string(); }
+            if !p.is_empty() { eff_pass = p.to_string(); }
+        }
+    }
+
+    let opts = PgConnectOptions::new()
+        .host(host)
+        .port(port)
+        .database(db_name)
+        .username(&eff_user)
+        .password(&eff_pass);
 
     PgPoolOptions::new()
         .max_connections(2)
         .acquire_timeout(Duration::from_secs(6))
-        .connect(&base_url)
+        .connect_with(opts)
         .await
         .map_err(|e| format!("{e}"))
 }
@@ -92,6 +146,7 @@ pub(super) async fn konsolidasi_dispatch(
         return match state
             .http
             .post(&target_url)
+            .header("Authorization", erp_basic_auth_header())
             .form(&[
                 ("responseCode", "dk-data-langganan"),
                 ("requestParam", "{}"),
@@ -214,14 +269,6 @@ pub(super) async fn konsolidasi_dispatch(
 
 async fn query_pg_json_list(pool: &PgPool, sql: &str) -> Result<Vec<Value>, String> {
     let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| format!("{e}"))?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let mut m = serde_json::Map::new();
-        for (i, c) in r.columns().iter().enumerate() {
-            let v: Option<String> = r.try_get(i).ok().flatten();
-            m.insert(c.name().to_string(), v.map(Value::String).unwrap_or(Value::Null));
-        }
-        out.push(Value::Object(m));
-    }
-    Ok(out)
+    let (_cols, decoded) = crate::infra::db_drivers::decode_pg_rows(&rows);
+    Ok(decoded.into_iter().map(Value::Object).collect())
 }
