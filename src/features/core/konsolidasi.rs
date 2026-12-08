@@ -156,10 +156,18 @@ pub(super) async fn konsolidasi_dispatch(
             .await
         {
             Ok(r) => match r.json::<Value>().await {
-                Ok(v) => (StatusCode::OK, Json(v)),
-                Err(_) => (StatusCode::BAD_REQUEST, Json(json!({ "STATUS": "N", "RESULT": "GAGAL MENDAPATKAN DATA" }))),
+                Ok(Value::Array(arr)) => (StatusCode::OK, Json(json!({ "STATUS": "Y", "RESULT": arr }))),
+                Ok(v) if v.get("STATUS").is_some() => (StatusCode::OK, Json(v)),
+                Ok(v) => (StatusCode::OK, Json(json!({ "STATUS": "Y", "RESULT": v }))),
+                Err(e) => {
+                    tracing::warn!("GET-DATA-LANGGANAN-ERP invalid JSON from {target_url}: {e}");
+                    (StatusCode::BAD_REQUEST, Json(json!({ "STATUS": "N", "RESULT": "GAGAL MENDAPATKAN DATA" })))
+                }
             },
-            Err(_) => (StatusCode::BAD_REQUEST, Json(json!({ "STATUS": "N", "RESULT": "GAGAL MENDAPATKAN DATA" }))),
+            Err(e) => {
+                tracing::warn!("GET-DATA-LANGGANAN-ERP request error to {target_url}: {e}");
+                (StatusCode::BAD_REQUEST, Json(json!({ "STATUS": "N", "RESULT": "GAGAL MENDAPATKAN DATA" })))
+            }
         };
     }
 
@@ -189,11 +197,14 @@ pub(super) async fn konsolidasi_dispatch(
             let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sch_konsol.mhs_langganan").fetch_one(&pool).await.unwrap_or(0);
             let part_req = (total + 1999) / 2000;
             let sql = format!(
-                "SELECT COALESCE(nama_langganan,'') AS nama_langganan, COALESCE(alamat,'') AS alamat, COALESCE(kode_kelurahan_lgn,'') AS kode_kelurahan_lgn, COALESCE(wilayah_deskripsi_lgn,'') AS wilayah_deskripsi_lgn, COALESCE(alamat_gudang,'') AS alamat_gudang, COALESCE(kode_kelurahan,'') AS kode_kelurahan, COALESCE(wilayah_deskripsi,'') AS wilayah_deskripsi, COALESCE(contact_person,'') AS contact_person, COALESCE(telepon,'') AS telepon, COALESCE(hp,'') AS hp, COALESCE(hp2,'') AS hp2, COALESCE(email1,'') AS email1, COALESCE(email2,'') AS email2, COALESCE(tahun_berdiri::text,'') AS tahun_berdiri, COALESCE(npwp,'') AS npwp, COALESCE(alamat_npwp,'') AS alamat_npwp, COALESCE(nomor_ktp,'') AS nomor_ktp, COALESCE(nama_ktp,'') AS nama_ktp, COALESCE(alamat_ktp,'') AS alamat_ktp, COALESCE(latitude::text,'') AS latitude, COALESCE(longitude::text,'') AS longitude, COALESCE(altitude::text,'') AS altitude, COALESCE(id_langganan,'') AS id_langganan FROM sch_konsol.mhs_langganan ORDER BY nama_langganan LIMIT 2000 OFFSET {offset}"
+                "SELECT COALESCE(nama_langganan,'') AS nama_langganan, COALESCE(alamat,'') AS alamat, COALESCE(kode_kelurahan_lgn,'') AS kode_kelurahan_lgn, COALESCE(wilayah_deskripsi_lgn,'') AS wilayah_deskripsi_lgn, COALESCE(alamat_gudang,'') AS alamat_gudang, COALESCE(kode_kelurahan,'') AS kode_kelurahan, COALESCE(wilayah_deskripsi,'') AS wilayah_deskripsi, COALESCE(contact_person,'') AS contact_person, COALESCE(telepon,'') AS telepon, COALESCE(hp,'') AS hp, COALESCE(hp2,'') AS hp2, COALESCE(email1,'') AS email1, COALESCE(email2,'') AS email2, COALESCE(tahun_berdiri::text,'') AS tahun_berdiri, COALESCE(npwp,'') AS npwp, COALESCE(alamat_npwp,'') AS alamat_npwp, COALESCE(nomor_ktp,'') AS nomor_ktp, COALESCE(nama_ktp,'') AS nama_ktp, COALESCE(alamat_ktp,'') AS alamat_ktp, COALESCE(latitude::text,'') AS latitude, COALESCE(longitude::text,'') AS longitude, COALESCE(altitude::text,'') AS altitude, COALESCE(id_langganan::text,'') AS id_langganan FROM sch_konsol.mhs_langganan ORDER BY nama_langganan LIMIT 2000 OFFSET {offset}"
             );
             match query_pg_json_list(&pool, &sql).await {
                 Ok(list) => (StatusCode::OK, Json(json!({ "STATUS": "Y", "RESULT": list, "PART_REQ": part_req }))),
-                Err(_) => (StatusCode::BAD_REQUEST, Json(json!({ "STATUS": "N", "RESULT": "GAGAL MENDAPATKAN DATA" }))),
+                Err(e) => {
+                    tracing::warn!("GET-DATA-LANGGANAN-KONSOLIDASI query error: {e}");
+                    (StatusCode::BAD_REQUEST, Json(json!({ "STATUS": "N", "RESULT": "GAGAL MENDAPATKAN DATA" })))
+                }
             }
         }
         "GET-DATA-LANGGANAN-PERUSAHAAN" => {
