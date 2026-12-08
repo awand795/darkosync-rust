@@ -81,25 +81,80 @@ pub fn collect_system_metrics() -> Value {
     };
     let load = System::load_average();
 
-    let disk_list: Vec<Value> = disks
-        .iter()
-        .map(|d| {
-            let tot = d.total_space();
-            let avail = d.available_space();
-            let used = tot.saturating_sub(avail);
-            let pct = if tot > 0 {
-                (used as f64 / tot as f64) * 100.0
-            } else {
-                0.0
-            };
+    let mut disk_by_mount: std::collections::BTreeMap<String, (String, u64, u64, u64, f64)> =
+        std::collections::BTreeMap::new();
+
+    for d in disks.iter() {
+        let fs = d.name().to_string_lossy().to_string();
+        let raw_mount = d.mount_point().to_string_lossy().to_string();
+
+        // Skip Docker internal overlayfs snapshots & container bind-mount files
+        if raw_mount.contains("/var/lib/docker/rootfs")
+            || raw_mount.contains("/containerd/io.containerd")
+            || fs.eq_ignore_ascii_case("overlay")
+            || raw_mount.starts_with("/app/")
+            || raw_mount == "/etc/hostname"
+            || raw_mount == "/etc/hosts"
+            || raw_mount == "/etc/resolv.conf"
+            || raw_mount == "/etc/timezone"
+            || raw_mount.starts_with("/usr/share/zoneinfo")
+        {
+            continue;
+        }
+
+        // Normalize /host mounts back to original host mount points
+        let mount = if raw_mount == "/host" {
+            "/".to_string()
+        } else if let Some(stripped) = raw_mount.strip_prefix("/host/") {
+            format!("/{stripped}")
+        } else {
+            raw_mount
+        };
+
+        let is_relevant = fs.starts_with("/dev/")
+            || mount == "/"
+            || fs.contains("sda")
+            || fs.contains("vda")
+            || fs.contains("vdb")
+            || fs.contains("vdc")
+            || fs.contains("nvme");
+
+        if !is_relevant {
+            continue;
+        }
+
+        let tot = d.total_space();
+        let avail = d.available_space();
+        let used = tot.saturating_sub(avail);
+        let pct = if tot > 0 {
+            (used as f64 / tot as f64) * 100.0
+        } else {
+            0.0
+        };
+
+        let prefer_new = match disk_by_mount.get(&mount) {
+            None => true,
+            Some((existing_fs, _, _, _, _)) => {
+                fs.starts_with("/dev/") && !existing_fs.starts_with("/dev/")
+            }
+        };
+        if prefer_new {
+            disk_by_mount.insert(mount, (fs, tot, used, avail, pct));
+        }
+    }
+
+    let disk_list: Vec<Value> = disk_by_mount
+        .into_iter()
+        .map(|(mount, (fs, tot, used, avail, pct))| {
+            let is_primary = mount == "/" || fs.contains("sda2") || fs.contains("vda2");
             json!({
-                "filesystem": d.name().to_string_lossy(),
-                "mount": d.mount_point().to_string_lossy(),
+                "filesystem": fs,
+                "mount": mount,
                 "totalBytes": tot,
                 "usedBytes": used,
                 "freeBytes": avail,
                 "usagePercent": (pct * 100.0).round() / 100.0,
-                "targetMatch": true
+                "targetMatch": is_primary
             })
         })
         .collect();

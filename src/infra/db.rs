@@ -11,9 +11,12 @@ pub async fn connect_postgres(database_url: &str, db_schema: &str) -> Result<PgP
         .after_connect(move |conn, _meta| {
             let schema = schema.clone();
             Box::pin(async move {
+                sqlx::query("SET TIME ZONE 'Asia/Jakarta'")
+                    .execute(&mut *conn)
+                    .await?;
                 if !schema.is_empty() {
                     let sql = format!("SET search_path TO {schema}, public");
-                    sqlx::query(&sql).execute(conn).await?;
+                    sqlx::query(&sql).execute(&mut *conn).await?;
                 }
                 Ok(())
             })

@@ -9,12 +9,28 @@ use crate::features::core::{ensure_app_group, send_notification_to_channels};
 use crate::features::AppState;
 use crate::infra::db_drivers;
 
+fn normalize_security_flags(ep: &mut ApiEndpointDto) {
+    if ep.security_mode.trim().is_empty() {
+        ep.security_mode = if ep.is_public {
+            "PUBLIC".to_string()
+        } else {
+            "API_KEY".to_string()
+        };
+    }
+    ep.is_public = ep.security_mode.eq_ignore_ascii_case("PUBLIC");
+}
+
 pub(super) async fn list_endpoints(State(state): State<AppState>) -> impl IntoResponse {
     match sqlx::query_as::<_, ApiEndpointDto>(&format!("{SELECT_ALL_COLS} ORDER BY created_at DESC"))
         .fetch_all(&state.pg)
         .await
     {
-        Ok(rows) => (StatusCode::OK, Json(json!(rows))),
+        Ok(mut rows) => {
+            for r in &mut rows {
+                normalize_security_flags(r);
+            }
+            (StatusCode::OK, Json(json!(rows)))
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
 }
@@ -25,7 +41,10 @@ pub(super) async fn get_endpoint(State(state): State<AppState>, Path(id): Path<S
         .fetch_optional(&state.pg)
         .await
     {
-        Ok(Some(row)) => (StatusCode::OK, Json(json!(row))),
+        Ok(Some(mut row)) => {
+            normalize_security_flags(&mut row);
+            (StatusCode::OK, Json(json!(row)))
+        }
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
@@ -49,9 +68,7 @@ pub(super) async fn create_endpoint(
     }
     ep.endpoint_path = normalize_path(&ep.endpoint_path);
     ep.method = ep.method.trim().to_ascii_uppercase();
-    if ep.security_mode.eq_ignore_ascii_case("PUBLIC") {
-        ep.is_public = true;
-    }
+    normalize_security_flags(&mut ep);
     ensure_app_group(&state.pg, "API_BUILDER", &ep.group_name).await;
 
     match insert_endpoint(&state.pg, &ep).await {
@@ -68,9 +85,7 @@ pub(super) async fn update_endpoint(
     ep.id = id;
     ep.endpoint_path = normalize_path(&ep.endpoint_path);
     ep.method = ep.method.trim().to_ascii_uppercase();
-    if ep.security_mode.eq_ignore_ascii_case("PUBLIC") {
-        ep.is_public = true;
-    }
+    normalize_security_flags(&mut ep);
     ensure_app_group(&state.pg, "API_BUILDER", &ep.group_name).await;
 
     match update_endpoint_db(&state.pg, &ep).await {
