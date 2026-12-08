@@ -40,7 +40,7 @@ services:
       GINEE_BASE_URL: "${GINEE_BASE_URL:-}"
 
       # Auth / Mail / Public URL
-      JWT_SECRET: "${JWT_SECRET:-darkosync-jwt-secret-key-2026-default-32bytes}"
+      JWT_SECRET: "${JWT_SECRET:-CHANGE_ME_IN_PRODUCTION_use_env_var}"
       PUBLIC_BACKEND_URL: "${PUBLIC_BACKEND_URL:-http://127.0.0.1:8081}"
       FRONTEND_URL: "${FRONTEND_URL:-}"
       MAIL_HOST: "${MAIL_HOST:-}"

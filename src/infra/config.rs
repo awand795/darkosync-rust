@@ -80,7 +80,9 @@ impl AppConfig {
             .unwrap_or(false);
 
         let jwt_secret = env::var("JWT_SECRET")
-            .unwrap_or_else(|_| "darkosync-jwt-secret-key-2026-default-32bytes".to_string());
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "CHANGE_ME_IN_PRODUCTION_use_env_var".to_string());
 
         let debezium_base_url = env::var("DEBEZIUM_BASE_URL")
             .unwrap_or_else(|_| "http://debezium:8083".to_string());

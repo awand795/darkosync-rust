@@ -12,34 +12,123 @@ use crate::features::telegram::run_telegram_schedule_now;
 use crate::features::AppState;
 use crate::infra::s3_service::S3Service;
 
-pub(super) async fn debezium_auto_heal_loop(state: AppState) {
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        let base = state.config.debezium_base_url.trim_end_matches('/');
-        let Ok(resp) = state.http.get(format!("{base}/connectors")).send().await else {
+async fn ensure_debezium_tunnels(state: &AppState) {
+    let base = state.config.debezium_base_url.trim_end_matches('/');
+    let Ok(resp) = state.http.get(format!("{base}/connectors?expand=info&expand=status")).send().await else {
+        return;
+    };
+    let Ok(Value::Object(all)) = resp.json::<Value>().await else {
+        return;
+    };
+
+    let conns = sqlx::query("SELECT id, name FROM connections WHERE use_ssh = TRUE")
+        .fetch_all(&state.pg)
+        .await
+        .unwrap_or_default();
+
+    for (conn_name, wrapper) in all {
+        if !conn_name.starts_with("source-") || !conn_name.ends_with("-shared") {
+            continue;
+        }
+        let cfg = &wrapper["info"]["config"];
+        let db_host = cfg["database.hostname"].as_str().unwrap_or("");
+        let db_port_opt = cfg["database.port"]
+            .as_str()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .or_else(|| cfg["database.port"].as_u64().and_then(|n| u16::try_from(n).ok()));
+        let is_local = matches!(
+            db_host,
+            "127.0.0.1" | "localhost" | "backend" | "tasks.backend" | "172.21.0.1"
+        );
+        let Some(assigned_port) = db_port_opt.filter(|_| is_local) else {
             continue;
         };
-        let Ok(names) = resp.json::<Vec<String>>().await else {
-            continue;
-        };
-        for name in names {
-            if let Ok(st_resp) = state.http.get(format!("{base}/connectors/{name}/status")).send().await {
-                if let Ok(st_val) = st_resp.json::<Value>().await {
-                    let c_failed = st_val["connector"]["state"].as_str() == Some("FAILED");
-                    let t_failed = st_val["tasks"]
-                        .as_array()
-                        .map(|arr| arr.iter().any(|t| t["state"].as_str() == Some("FAILED")))
-                        .unwrap_or(false);
-                    if c_failed || t_failed {
-                        let _ = state
-                            .http
-                            .post(format!("{base}/connectors/{name}/restart?includeTasks=true&onlyFailed=true"))
-                            .send()
-                            .await;
+
+        let base_name = &conn_name["source-".len()..conn_name.len() - "-shared".len()];
+        for row in &conns {
+            let cid: String = row.try_get("id").unwrap_or_default();
+            let cname: String = row.try_get("name").unwrap_or_default();
+            let c_base: String = cname
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || ch == '_' {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if c_base != base_name {
+                continue;
+            }
+            if let Ok(spec) = crate::infra::db_drivers::load_conn_spec_by_id(&state.pg, &cid).await {
+                if spec.use_ssh {
+                    let ssh_cfg = crate::infra::ssh_tunnel::SshTunnelConfig {
+                        ssh_host: spec.ssh_host.clone(),
+                        ssh_port: spec.ssh_port as u16,
+                        ssh_username: spec.ssh_username.clone(),
+                        ssh_password: spec.ssh_password.clone(),
+                        ssh_key_file: spec.ssh_key_file.clone(),
+                        remote_host: spec.host.clone(),
+                        remote_port: spec.port as u16,
+                    };
+                    match state
+                        .ssh
+                        .get_or_open_tunnel_on_port(&cid, &ssh_cfg, Some(assigned_port))
+                        .await
+                    {
+                        Ok(p) => tracing::info!(
+                            "Debezium SSH tunnel ready for {} ({}) on port {}",
+                            cname,
+                            conn_name,
+                            p
+                        ),
+                        Err(e) => tracing::warn!(
+                            "Failed Debezium SSH tunnel for {} ({}) on port {}: {}",
+                            cname,
+                            conn_name,
+                            assigned_port,
+                            e
+                        ),
                     }
                 }
             }
         }
+    }
+}
+
+pub(super) async fn debezium_auto_heal_loop(state: AppState) {
+    ensure_debezium_tunnels(&state).await;
+    loop {
+        let base = state.config.debezium_base_url.trim_end_matches('/');
+        if let Ok(resp) = state.http.get(format!("{base}/connectors")).send().await {
+            if let Ok(names) = resp.json::<Vec<String>>().await {
+                let mut ensured = false;
+                for name in names {
+                    if let Ok(st_resp) = state.http.get(format!("{base}/connectors/{name}/status")).send().await {
+                        if let Ok(st_val) = st_resp.json::<Value>().await {
+                            let c_failed = st_val["connector"]["state"].as_str() == Some("FAILED");
+                            let t_failed = st_val["tasks"]
+                                .as_array()
+                                .map(|arr| arr.iter().any(|t| t["state"].as_str() == Some("FAILED")))
+                                .unwrap_or(false);
+                            if c_failed || t_failed {
+                                if !ensured {
+                                    ensure_debezium_tunnels(&state).await;
+                                    ensured = true;
+                                }
+                                let _ = state
+                                    .http
+                                    .post(format!("{base}/connectors/{name}/restart?includeTasks=true&onlyFailed=true"))
+                                    .send()
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
 }
 

@@ -42,9 +42,20 @@ impl SshTunnelManager {
         conn_id: &str,
         cfg: &SshTunnelConfig,
     ) -> Result<u16, String> {
+        self.get_or_open_tunnel_on_port(conn_id, cfg, None).await
+    }
+
+    pub async fn get_or_open_tunnel_on_port(
+        &self,
+        conn_id: &str,
+        cfg: &SshTunnelConfig,
+        preferred_port: Option<u16>,
+    ) -> Result<u16, String> {
         let mut map = self.tunnels.lock().await;
         if let Some(existing) = map.get_mut(conn_id) {
-            let alive = matches!(existing.child.try_wait(), Ok(None))
+            let port_matches = preferred_port.map(|p| existing.local_port == p).unwrap_or(true);
+            let alive = port_matches
+                && matches!(existing.child.try_wait(), Ok(None))
                 && TcpStream::connect(("127.0.0.1", existing.local_port))
                     .await
                     .is_ok();
@@ -55,7 +66,10 @@ impl SshTunnelManager {
             map.remove(conn_id);
         }
 
-        let local_port = allocate_local_port()?;
+        let local_port = match preferred_port {
+            Some(p) => p,
+            None => allocate_local_port()?,
+        };
         let mut key_path_opt = None;
 
         let forward_spec = format!(

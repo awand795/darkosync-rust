@@ -81,16 +81,46 @@ async fn record_webhook_log(
     .await;
 }
 
-fn json_path_lookup<'a>(val: &'a Value, path: &str) -> Option<&'a Value> {
+fn json_path_direct<'a>(val: &'a Value, path: &str) -> Option<&'a Value> {
     let mut cur = val;
     for part in path.split('.') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
         cur = match cur {
-            Value::Object(m) => m.get(part)?,
-            Value::Array(a) => a.get(part.parse::<usize>().ok()?)?,
+            Value::Object(m) => m.get(p)?,
+            Value::Array(a) => a.get(p.parse::<usize>().ok()?)?,
             _ => return None,
         };
     }
     Some(cur)
+}
+
+fn json_path_lookup(val: &Value, path: &str) -> Option<Value> {
+    let clean = path.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(v) = json_path_direct(val, clean) {
+        return Some(v.clone());
+    }
+    for container in ["payload", "data"] {
+        if let Some(sub) = val.get(container) {
+            if sub.is_object() {
+                if let Some(v) = json_path_direct(sub, clean) {
+                    return Some(v.clone());
+                }
+            } else if let Some(s) = sub.as_str() {
+                if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                    if let Some(v) = json_path_lookup(&parsed, clean) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 async fn run_enrichment_if_enabled(state: AppState, wh: WebhookConfigDto, rows: Vec<Value>, raw_payload: String) {
@@ -148,7 +178,7 @@ async fn run_enrichment_if_enabled(state: AppState, wh: WebhookConfigDto, rows: 
         for item in &rows {
             let matched = rules.iter().all(|(fk, fv)| {
                 json_path_lookup(item, fk)
-                    .map(|v| db_drivers::json_scalar_to_string(v).eq_ignore_ascii_case(fv))
+                    .map(|v| db_drivers::json_scalar_to_string(&v).eq_ignore_ascii_case(fv))
                     .unwrap_or(false)
             });
             if !matched {
@@ -157,7 +187,7 @@ async fn run_enrichment_if_enabled(state: AppState, wh: WebhookConfigDto, rows: 
             let mut dp = HashMap::new();
             for (tp, src_path) in &mappings {
                 if let Some(v) = json_path_lookup(item, src_path) {
-                    let s = db_drivers::json_scalar_to_string(v);
+                    let s = db_drivers::json_scalar_to_string(&v);
                     dp.insert(tp.clone(), s.clone());
                     dp.entry("pk".into()).or_insert_with(|| s.clone());
                     dp.entry("value".into()).or_insert_with(|| s.clone());
