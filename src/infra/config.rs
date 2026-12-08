@@ -4,6 +4,7 @@ use std::env;
 pub struct AppConfig {
     pub port: u16,
     pub database_url: String,
+    pub db_schema: String,
     pub redis_url: String,
     pub scheduling_enabled: bool,
     pub jwt_secret: String,
@@ -31,6 +32,12 @@ impl AppConfig {
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(8081);
 
+        let db_schema = env::var("DB_SCHEMA")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "sch_sync".to_string());
+
         let database_url = env::var("DATABASE_URL")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -42,7 +49,9 @@ impl AppConfig {
                     let db_pass = env::var("DB_PASSWORD").unwrap_or_default();
                     let eu = urlencoding::encode(&db_user);
                     let ep = urlencoding::encode(&db_pass);
-                    format!("postgres://{eu}:{ep}@{db_host}:{db_port}/{db_name}")
+                    let search_opt = format!("-c search_path={db_schema},public");
+                    let opts = urlencoding::encode(&search_opt);
+                    format!("postgres://{eu}:{ep}@{db_host}:{db_port}/{db_name}?options={opts}")
                 } else {
                     "postgres://postgres:rustlocal@127.0.0.1:5433/darkosync_rust".to_string()
                 }
@@ -124,6 +133,7 @@ impl AppConfig {
         Self {
             port,
             database_url,
+            db_schema,
             redis_url,
             scheduling_enabled,
             jwt_secret,

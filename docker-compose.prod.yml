@@ -16,6 +16,7 @@ services:
       DB_NAME: "${DB_NAME:-data_setting_sync}"
       DB_USER: "${DB_USER:-postgres}"
       DB_PASSWORD: "${INTERNAL_DB_PASSWORD:-}"
+      DB_SCHEMA: "${DB_SCHEMA:-sch_sync}"
       DATABASE_URL: "${DATABASE_URL:-}"
 
       # Host-installed Kafka & Debezium (native on server host)

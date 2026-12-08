@@ -212,7 +212,7 @@ pub async fn run_clickhouse_optimize(state: AppState, id: String) {
     let started = Instant::now();
     let cid = match s.connection_id.as_deref().filter(|c| !c.trim().is_empty()) {
         Some(c) => c.to_string(),
-        None => sqlx::query_scalar::<_, String>("SELECT id FROM connections WHERE LOWER(db_type)='clickhouse' LIMIT 1")
+        None => sqlx::query_scalar::<_, String>("SELECT id FROM connections WHERE LOWER(type)='clickhouse' LIMIT 1")
             .fetch_optional(&state.pg)
             .await
             .ok()

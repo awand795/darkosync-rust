@@ -70,7 +70,7 @@ pub fn normalized_driver(raw: &str) -> String {
 pub async fn load_conn_spec_by_id(pg: &PgPool, id: &str) -> Result<TargetConnSpec, String> {
     let row = sqlx::query(
         r#"
-        SELECT id, db_type, host, port, database_name, schema_name, username, password,
+        SELECT id, type AS db_type, host, port, database_name, schema_name, username, password,
                ssl_mode, use_ssh, ssh_host, ssh_port, ssh_username, ssh_password, ssh_key_file
         FROM connections WHERE id = $1
         "#,

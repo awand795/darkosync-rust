@@ -38,7 +38,7 @@ async fn main() {
         config.scheduling_enabled
     );
 
-    let pg = infra::db::connect_postgres(&config.database_url)
+    let pg = infra::db::connect_postgres(&config.database_url, &config.db_schema)
         .await
         .expect("Failed to connect to local PostgreSQL");
     tracing::info!("Connected to local PostgreSQL metadata DB");

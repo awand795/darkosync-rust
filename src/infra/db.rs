@@ -2,11 +2,22 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::time::Duration;
 
-pub async fn connect_postgres(database_url: &str) -> Result<PgPool, sqlx::Error> {
+pub async fn connect_postgres(database_url: &str, db_schema: &str) -> Result<PgPool, sqlx::Error> {
+    let schema = db_schema.trim().to_string();
     let pool = PgPoolOptions::new()
         .max_connections(10)
         .min_connections(1)
         .acquire_timeout(Duration::from_secs(10))
+        .after_connect(move |conn, _meta| {
+            let schema = schema.clone();
+            Box::pin(async move {
+                if !schema.is_empty() {
+                    let sql = format!("SET search_path TO {schema}, public");
+                    sqlx::query(&sql).execute(conn).await?;
+                }
+                Ok(())
+            })
+        })
         .connect(database_url)
         .await?;
 
@@ -20,7 +31,7 @@ async fn init_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
         CREATE TABLE IF NOT EXISTS connections (
             id VARCHAR(64) PRIMARY KEY,
             name VARCHAR(150) NOT NULL,
-            db_type VARCHAR(50) NOT NULL,
+            type VARCHAR(50) NOT NULL,
             host VARCHAR(255) NOT NULL,
             port INTEGER NOT NULL,
             database_name VARCHAR(150) NOT NULL,

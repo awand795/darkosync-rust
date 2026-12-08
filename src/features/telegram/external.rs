@@ -352,7 +352,7 @@ pub(super) async fn ext_connections(State(state): State<AppState>, headers: Head
     if !authenticate_external_token(&state.pg, &headers, q.token.as_deref()).await {
         return unauth_external();
     }
-    let rows = sqlx::query("SELECT id, name, db_type, host, port, database_name FROM connections ORDER BY name ASC").fetch_all(&state.pg).await.unwrap_or_default();
+    let rows = sqlx::query("SELECT id, name, type AS db_type, host, port, database_name FROM connections ORDER BY name ASC").fetch_all(&state.pg).await.unwrap_or_default();
     let list: Vec<Value> = rows.iter().map(|r| json!({
         "id": r.try_get::<String, _>("id").unwrap_or_default(),
         "name": r.try_get::<String, _>("name").unwrap_or_default(),

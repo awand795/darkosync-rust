@@ -31,7 +31,7 @@ pub async fn scan_pg_replication_slots(state: &AppState, conn_id: Option<&str>) 
             .map(|s| vec![(cname, s)])
             .unwrap_or_default()
     } else {
-        let rows = sqlx::query("SELECT id, name FROM connections WHERE LOWER(db_type) IN ('postgresql', 'postgres')")
+        let rows = sqlx::query("SELECT id, name FROM connections WHERE LOWER(type) IN ('postgresql', 'postgres')")
             .fetch_all(&state.pg)
             .await
             .unwrap_or_default();

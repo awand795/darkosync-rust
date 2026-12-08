@@ -203,7 +203,7 @@ pub(super) async fn get_pipeline_sources(State(state): State<AppState>, Path(dep
         .unwrap_or_default();
     let active_set: HashSet<String> = sids_csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
 
-    let conns = sqlx::query("SELECT id, name, db_type, database_name, is_dwh_source FROM connections").fetch_all(&state.pg).await.unwrap_or_default();
+    let conns = sqlx::query("SELECT id, name, type AS db_type, database_name, is_dwh_source FROM connections").fetch_all(&state.pg).await.unwrap_or_default();
     let mut active_sources = Vec::new();
     let mut available_sources = Vec::new();
     for c in &conns {

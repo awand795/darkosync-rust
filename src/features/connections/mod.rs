@@ -80,7 +80,7 @@ pub struct ConnectionRecord {
     pub id: String,
     pub name: String,
     #[serde(rename = "type")]
-    #[sqlx(rename = "db_type")]
+    #[sqlx(rename = "type")]
     pub db_type: String,
     pub host: String,
     pub port: i32,
@@ -155,7 +155,7 @@ async fn load_connection(
     id: &str,
 ) -> Result<ConnectionRecord, (StatusCode, Json<serde_json::Value>)> {
     match sqlx::query_as::<_, ConnectionRecord>(
-        "SELECT id, name, db_type, host, port, database_name, schema_name, username, password, ssl_mode, is_dwh_source, use_ssh, ssh_host, ssh_port, ssh_username, ssh_password, ssh_key_file, read_only FROM connections WHERE id = $1",
+        "SELECT id, name, type, host, port, database_name, schema_name, username, password, ssl_mode, is_dwh_source, use_ssh, ssh_host, ssh_port, ssh_username, ssh_password, ssh_key_file, read_only FROM connections WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pg)
@@ -195,7 +195,7 @@ fn record_to_spec(c: &ConnectionRecord) -> TargetConnSpec {
 
 async fn list_connections(State(state): State<AppState>) -> impl IntoResponse {
     let res = sqlx::query_as::<_, ConnectionRecord>(
-        "SELECT id, name, db_type, host, port, database_name, schema_name, username, password, ssl_mode, is_dwh_source, use_ssh, ssh_host, ssh_port, ssh_username, ssh_password, ssh_key_file, read_only FROM connections ORDER BY name ASC",
+        "SELECT id, name, type, host, port, database_name, schema_name, username, password, ssl_mode, is_dwh_source, use_ssh, ssh_host, ssh_port, ssh_username, ssh_password, ssh_key_file, read_only FROM connections ORDER BY name ASC",
     )
     .fetch_all(&state.pg)
     .await;
@@ -231,7 +231,7 @@ async fn create_connection(
     let res = sqlx::query(
         r#"
         INSERT INTO connections (
-            id, name, db_type, host, port, database_name, schema_name, username, password,
+            id, name, type, host, port, database_name, schema_name, username, password,
             ssl_mode, is_dwh_source, use_ssh, ssh_host, ssh_port, ssh_username, ssh_password,
             ssh_key_file, ssh_passphrase, ssl_ca_file, ssl_cert_file, ssl_key_file, read_only
         )
@@ -303,7 +303,7 @@ async fn update_connection(
         r#"
         UPDATE connections
         SET name = $2,
-            db_type = $3,
+            type = $3,
             host = $4,
             port = $5,
             database_name = $6,
@@ -322,8 +322,7 @@ async fn update_connection(
             ssl_ca_file = $19,
             ssl_cert_file = $20,
             ssl_key_file = $21,
-            read_only = $22,
-            updated_at = CURRENT_TIMESTAMP
+            read_only = $22
         WHERE id = $1
         "#,
     )

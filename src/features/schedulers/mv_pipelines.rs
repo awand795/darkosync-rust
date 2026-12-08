@@ -14,7 +14,7 @@ async fn resolve_clickhouse_spec(
         return db_drivers::load_conn_spec_by_id(&state.pg, cid).await;
     }
     let row = sqlx::query(
-        "SELECT id FROM connections WHERE LOWER(db_type) = 'clickhouse' LIMIT 1",
+        "SELECT id FROM connections WHERE LOWER(type) = 'clickhouse' LIMIT 1",
     )
     .fetch_optional(&state.pg)
     .await
