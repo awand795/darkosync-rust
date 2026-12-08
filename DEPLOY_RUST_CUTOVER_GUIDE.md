@@ -122,8 +122,15 @@ Setelah `darkosync-backend-rust` berstatus `UP`, verifikasi semua service beriku
 
 ## 5. Rollback Darurat ke Spring Boot (Instan)
 
-Jika ada fitur kritis yang gagal atau service tidak berjalan normal, segera kembalikan ke Spring Boot:
+Script `/home/awanda/darkosync/rollback-spring.sh` **sudah terpasang langsung di server** (`chmod +x`). Jika ada fitur kritis yang gagal atau service tidak berjalan normal, agent di rumah tinggal jalankan **1 perintah ini**:
 
+```bash
+ssh -i "$HOME/.ssh/awanda.pem" -p 8822 awanda@94.237.69.119 "bash /home/awanda/darkosync/rollback-spring.sh"
+```
+
+Script tersebut otomatis menghentikan `darkosync-backend-rust`, menyalakan kembali `darkosync-backend` (Spring Boot), dan menunggu `/api/health` hingga `UP`.
+
+Atau secara manual di server:
 ```bash
 ssh -i "$HOME/.ssh/awanda.pem" -p 8822 awanda@94.237.69.119 "
   cd /home/awanda/darkosync
