@@ -414,17 +414,19 @@ async fn execute_single_route(
         let raw_url = route.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
         let mut final_url = render_string_template(raw_url, params);
 
+        let mut query_map = Map::new();
         if let Some(qp) = route.get("queryParams").and_then(|v| v.as_object()) {
-            let pairs: Vec<String> = qp
-                .iter()
-                .map(|(k, v)| {
-                    let sv = render_string_template(v.as_str().unwrap_or(""), params);
-                    format!("{}={}", urlencoding::encode(k), urlencoding::encode(&sv))
-                })
-                .collect();
-            if !pairs.is_empty() {
-                final_url.push(if final_url.contains('?') { '&' } else { '?' });
-                final_url.push_str(&pairs.join("&"));
+            for (k, v) in qp {
+                let sv = render_string_template(v.as_str().unwrap_or(""), params);
+                query_map.insert(k.clone(), Value::String(sv));
+            }
+        }
+
+        let mut headers_map = Map::new();
+        if let Some(hdrs) = route.get("headers").and_then(|v| v.as_object()) {
+            for (hk, hv) in hdrs {
+                let val = render_string_template(hv.as_str().unwrap_or(""), params);
+                headers_map.insert(hk.clone(), Value::String(val));
             }
         }
 
@@ -443,24 +445,58 @@ async fn execute_single_route(
         let mut rendered_body = render_string_template(body_tpl, params);
         let mut final_method_str = method_str.clone();
         if !req_script.is_empty() {
-            if let Ok(Some(ov)) = super::js_engine::run_request_script(
+            match super::js_engine::run_request_script(
                 req_script,
                 params,
-                json!({ "targetType": "HTTP", "method": final_method_str, "url": final_url, "body": rendered_body }),
+                json!({
+                    "targetType": "HTTP",
+                    "method": final_method_str,
+                    "url": final_url,
+                    "headers": Value::Object(headers_map.clone()),
+                    "queryParams": Value::Object(query_map.clone()),
+                    "body": rendered_body
+                }),
             )
             .await
             {
-                if let Some(u) = ov.get("url").and_then(|v| v.as_str()) {
-                    final_url = u.to_string();
+                Ok(Some(ov)) => {
+                    if let Some(u) = ov.get("url").and_then(|v| v.as_str()) {
+                        final_url = u.to_string();
+                    }
+                    if let Some(m) = ov.get("method").and_then(|v| v.as_str()) {
+                        final_method_str = m.to_ascii_uppercase();
+                    }
+                    if let Some(h) = ov.get("headers").and_then(|v| v.as_object()) {
+                        headers_map = h.clone();
+                    }
+                    if let Some(q) = ov.get("queryParams").and_then(|v| v.as_object()) {
+                        query_map = q.clone();
+                    }
+                    if let Some(b) = ov.get("body") {
+                        rendered_body = b.as_str().map(str::to_string).unwrap_or_else(|| b.to_string());
+                    }
                 }
-                if let Some(m) = ov.get("method").and_then(|v| v.as_str()) {
-                    final_method_str = m.to_ascii_uppercase();
-                }
-                if let Some(b) = ov.get("body") {
-                    rendered_body = b.as_str().map(str::to_string).unwrap_or_else(|| b.to_string());
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!("Gateway requestScript error for route '{}': {}", rname, e);
                 }
             }
         }
+
+        if !query_map.is_empty() {
+            let pairs: Vec<String> = query_map
+                .iter()
+                .map(|(k, v)| {
+                    let sv = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                    format!("{}={}", urlencoding::encode(k), urlencoding::encode(&sv))
+                })
+                .collect();
+            if !pairs.is_empty() {
+                final_url.push(if final_url.contains('?') { '&' } else { '?' });
+                final_url.push_str(&pairs.join("&"));
+            }
+        }
+
         let method = Method::from_bytes(final_method_str.as_bytes()).unwrap_or(Method::GET);
 
         let auth_type = route
@@ -483,11 +519,13 @@ async fn execute_single_route(
 
         for attempt in 0..=retry_count {
             let mut req = client.request(method.clone(), &final_url);
-            if let Some(hdrs) = route.get("headers").and_then(|v| v.as_object()) {
-                for (hk, hv) in hdrs {
-                    let val = render_string_template(hv.as_str().unwrap_or(""), params);
-                    req = req.header(hk, val);
+            let mut has_content_type = false;
+            for (hk, hv) in &headers_map {
+                let val = hv.as_str().map(str::to_string).unwrap_or_else(|| hv.to_string());
+                if hk.eq_ignore_ascii_case("content-type") {
+                    has_content_type = true;
                 }
+                req = req.header(hk, val);
             }
             match auth_type.as_str() {
                 "BEARER" if !auth_val.is_empty() => {
@@ -507,13 +545,15 @@ async fn execute_single_route(
 
             if matches!(method, Method::POST | Method::PUT | Method::PATCH) && !rendered_body.trim().is_empty() {
                 if content_type == "FORM_URLENCODED" {
-                    req = req
-                        .header("Content-Type", "application/x-www-form-urlencoded")
-                        .body(rendered_body.clone());
+                    if !has_content_type {
+                        req = req.header("Content-Type", "application/x-www-form-urlencoded");
+                    }
+                    req = req.body(rendered_body.clone());
                 } else if content_type != "NONE" {
-                    req = req
-                        .header("Content-Type", "application/json")
-                        .body(rendered_body.clone());
+                    if !has_content_type {
+                        req = req.header("Content-Type", "application/json");
+                    }
+                    req = req.body(rendered_body.clone());
                 }
             }
 
