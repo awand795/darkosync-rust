@@ -6,7 +6,7 @@ set -euo pipefail
 
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.prod.yml}"
 SPRING_CONTAINER="${SPRING_CONTAINER:-darkosync-backend}"
-RUST_HEALTH_URL="${RUST_HEALTH_URL:-http://127.0.0.1:5300/api/health}"
+RUST_HEALTH_URL="${RUST_HEALTH_URL:-http://127.0.0.1:8081/api/health}"
 
 echo "[1/4] Pulling latest awandadarkotech/darkosync-backend-rust:latest..."
 docker compose -f "$COMPOSE_FILE" pull backend
@@ -18,7 +18,7 @@ else
   echo "[2/4] Spring Boot container '$SPRING_CONTAINER' is not running, skipping stop."
 fi
 
-echo "[3/4] Starting DarkoSync Rust backend on port 5300..."
+echo "[3/4] Starting DarkoSync Rust backend on host port 8081..."
 docker compose -f "$COMPOSE_FILE" up -d
 
 echo "[4/4] Waiting for Rust backend healthcheck ($RUST_HEALTH_URL)..."
