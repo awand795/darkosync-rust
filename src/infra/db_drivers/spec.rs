@@ -295,9 +295,11 @@ pub async fn connect_pg(
         .password(&spec.password)
         .ssl_mode(ssl);
 
+    let mut pg_opts: Vec<(&str, String)> = vec![("TimeZone", "Asia/Jakarta".to_string())];
     if !spec.schema.trim().is_empty() {
-        opts = opts.options([("search_path", format!("{},public", spec.schema.trim()))]);
+        pg_opts.push(("search_path", format!("{},public", spec.schema.trim())));
     }
+    opts = opts.options(pg_opts);
 
     PgPoolOptions::new()
         .max_connections(4)
