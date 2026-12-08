@@ -295,15 +295,21 @@ pub async fn connect_pg(
         .password(&spec.password)
         .ssl_mode(ssl);
 
-    let mut pg_opts: Vec<(&str, String)> = vec![("TimeZone", "Asia/Jakarta".to_string())];
     if !spec.schema.trim().is_empty() {
-        pg_opts.push(("search_path", format!("{},public", spec.schema.trim())));
+        opts = opts.options([("search_path", format!("{},public", spec.schema.trim()))]);
     }
-    opts = opts.options(pg_opts);
 
     PgPoolOptions::new()
         .max_connections(4)
         .acquire_timeout(Duration::from_secs(10))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("SET TIME ZONE 'Asia/Jakarta'")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
         .connect_with(opts)
         .await
         .map_err(|e| format!("{e}"))
