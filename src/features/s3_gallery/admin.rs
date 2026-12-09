@@ -444,7 +444,7 @@ async fn download_single(
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": e })),
+                Json(serde_json::json!({ "error": e })),
             )
                 .into_response()
         }
