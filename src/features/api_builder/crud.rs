@@ -511,8 +511,14 @@ pub async fn execute_endpoint_push(
             update_push_status(&state.pg, &ep.id, "FAILED", &msg).await;
             if ep.notify_on_failure {
                 if let Some(ch) = ep.notification_channel_id.as_deref() {
-                    let html = format!("<b>[API Push FAILED] {}</b>\n<pre>{msg}</pre>", ep.name);
-                    let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &html).await;
+                    let esc = crate::features::core::notifications::escape_html;
+                    let now_wib = (chrono::Utc::now() + chrono::Duration::hours(7)).format("%Y-%m-%d %H:%M:%S WIB").to_string();
+                    let html = format!(
+                        "🚨 <b>[API Builder Alert] Jadwal Eksekusi Gagal</b>\n\n• <b>API Endpoint:</b> {} (<code>{}</code>)\n• <b>Baris:</b> 0 baris\n• <b>Waktu:</b> {now_wib}\n• <b>Status / Error:</b> <pre>{}</pre>\n\n<i>Mohon periksa sintaks SQL atau status target endpoint Anda.</i>",
+                        esc(&ep.name), esc(&ep.path), esc(&msg.chars().take(800).collect::<String>())
+                    );
+                    let md = crate::features::core::notifications::html_to_discord_md(&html);
+                    let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &md).await;
                 }
             }
             return json!({
@@ -525,6 +531,8 @@ pub async fn execute_endpoint_push(
 
     let row_count = res.rows.len();
     let rows_val: Vec<Value> = res.rows.into_iter().map(Value::Object).collect();
+    let preview_json = serde_json::to_string_pretty(&rows_val.iter().take(3).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into());
+    let preview_short: String = preview_json.chars().take(700).collect();
     let target_url = ep.target_url.as_deref().unwrap_or("").trim();
 
     if target_url.is_empty() {
@@ -533,8 +541,14 @@ pub async fn execute_endpoint_push(
         update_push_status(&state.pg, &ep.id, "SUCCESS", &msg).await;
         if ep.notify_on_success {
             if let Some(ch) = ep.notification_channel_id.as_deref() {
-                let html = format!("<b>[API Push SUCCESS] {}</b>\nRows: {row_count} ({dur}ms)", ep.name);
-                let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &html).await;
+                let esc = crate::features::core::notifications::escape_html;
+                let now_wib = (chrono::Utc::now() + chrono::Duration::hours(7)).format("%Y-%m-%d %H:%M:%S WIB").to_string();
+                let html = format!(
+                    "✅ <b>[API Builder] Jadwal Eksekusi Berhasil</b>\n\n• <b>API Endpoint:</b> {} (<code>{}</code>)\n• <b>Jumlah Baris:</b> {row_count} baris\n• <b>Durasi:</b> {dur} ms\n• <b>Waktu:</b> {now_wib}\n\n<b>Preview Hasil:</b>\n<pre>{}</pre>",
+                    esc(&ep.name), esc(&ep.path), esc(&preview_short)
+                );
+                let md = crate::features::core::notifications::html_to_discord_md(&html);
+                let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &md).await;
             }
         }
         return json!({
@@ -568,18 +582,28 @@ pub async fn execute_endpoint_push(
                 body_txt
             };
             let dur = started.elapsed().as_millis() as i64;
-            let ok = (200..400).contains(&st);
+            let ok = (200..300).contains(&st);
             let msg = format!("HTTP {st} ({row_count} rows in {dur}ms)");
             update_push_status(&state.pg, &ep.id, if ok { "SUCCESS" } else { "FAILED" }, &msg).await;
+            let esc = crate::features::core::notifications::escape_html;
+            let now_wib = (chrono::Utc::now() + chrono::Duration::hours(7)).format("%Y-%m-%d %H:%M:%S WIB").to_string();
             if ok && ep.notify_on_success {
                 if let Some(ch) = ep.notification_channel_id.as_deref() {
-                    let html = format!("<b>[API Push SUCCESS] {}</b>\n{msg}", ep.name);
-                    let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &html).await;
+                    let html = format!(
+                        "✅ <b>[API Builder] Jadwal Eksekusi Berhasil</b>\n\n• <b>API Endpoint:</b> {} (<code>{}</code>)\n• <b>Target URL:</b> <code>{}</code>\n• <b>Jumlah Baris:</b> {row_count} baris\n• <b>Durasi:</b> {dur} ms\n• <b>Waktu:</b> {now_wib}\n\n<b>Preview Hasil:</b>\n<pre>{}</pre>",
+                        esc(&ep.name), esc(&ep.path), esc(target_url), esc(&preview_short)
+                    );
+                    let md = crate::features::core::notifications::html_to_discord_md(&html);
+                    let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &md).await;
                 }
             } else if !ok && ep.notify_on_failure {
                 if let Some(ch) = ep.notification_channel_id.as_deref() {
-                    let html = format!("<b>[API Push FAILED] {}</b>\n{msg}\n{short}", ep.name);
-                    let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &html).await;
+                    let html = format!(
+                        "🚨 <b>[API Builder Alert] Jadwal Eksekusi Gagal</b>\n\n• <b>API Endpoint:</b> {} (<code>{}</code>)\n• <b>Target URL:</b> <code>{}</code>\n• <b>Baris:</b> {row_count} baris\n• <b>Waktu:</b> {now_wib}\n• <b>Status / Error:</b> <pre>{msg}\n{}</pre>\n\n<i>Mohon periksa sintaks SQL atau status target endpoint Anda.</i>",
+                        esc(&ep.name), esc(&ep.path), esc(target_url), esc(&short)
+                    );
+                    let md = crate::features::core::notifications::html_to_discord_md(&html);
+                    let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &md).await;
                 }
             }
             if ok {
@@ -606,6 +630,18 @@ pub async fn execute_endpoint_push(
             let dur = started.elapsed().as_millis() as i64;
             let msg = e.to_string();
             update_push_status(&state.pg, &ep.id, "FAILED", &msg).await;
+            if ep.notify_on_failure {
+                if let Some(ch) = ep.notification_channel_id.as_deref() {
+                    let esc = crate::features::core::notifications::escape_html;
+                    let now_wib = (chrono::Utc::now() + chrono::Duration::hours(7)).format("%Y-%m-%d %H:%M:%S WIB").to_string();
+                    let html = format!(
+                        "🚨 <b>[API Builder Alert] Jadwal Eksekusi Gagal</b>\n\n• <b>API Endpoint:</b> {} (<code>{}</code>)\n• <b>Target URL:</b> <code>{}</code>\n• <b>Baris:</b> {row_count} baris\n• <b>Waktu:</b> {now_wib}\n• <b>Status / Error:</b> <pre>{}</pre>\n\n<i>Mohon periksa sintaks SQL atau status target endpoint Anda.</i>",
+                        esc(&ep.name), esc(&ep.path), esc(target_url), esc(&msg.chars().take(800).collect::<String>())
+                    );
+                    let md = crate::features::core::notifications::html_to_discord_md(&html);
+                    let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &md).await;
+                }
+            }
             json!({
                 "success": false,
                 "durationMs": dur,

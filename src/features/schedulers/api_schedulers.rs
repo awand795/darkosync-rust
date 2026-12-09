@@ -621,13 +621,32 @@ pub async fn execute_api_scheduler_and_save(
         Err(e) => ("FAILED", e),
     };
 
-    if status_label == "FAILED" {
+    if status_label == "FAILED" && !msg.contains("DB_OFFLINE") {
         if let Some(ch) = cfg.notification_channel_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let esc = crate::features::core::notifications::escape_html;
+            let now_wib = (chrono::Utc::now() + chrono::Duration::hours(7)).format("%Y-%m-%d %H:%M:%S").to_string();
+            let grp_suffix = cfg.group_name.as_deref().filter(|g| !g.trim().is_empty())
+                .map(|g| format!(" (Grup: {})", esc(g)))
+                .unwrap_or_default();
+            let tgt_line = cfg.target_table.as_deref().filter(|t| !t.trim().is_empty())
+                .map(|t| format!("• <b>Target Table:</b> <code>{}</code>\n", esc(t)))
+                .unwrap_or_default();
+            let kode_line = cfg.kode_data.as_deref().filter(|k| !k.trim().is_empty())
+                .map(|k| format!("• <b>Kode Data:</b> <code>{}</code>\n", esc(k)))
+                .unwrap_or_default();
+            let err_short: String = msg.chars().take(800).collect();
             let html = format!(
-                "<b>âš ï¸ API Scheduler Failed</b>\nName: <code>{}</code>\nMessage: <pre>{}</pre>",
-                cfg.name, msg
+                "🚨 <b>[API Scheduler Alert] Jadwal Eksekusi Gagal</b>\n\n• <b>Job Name:</b> {}{}\n• <b>Target API:</b> [<code>{}</code>] {}\n{}{}• <b>Waktu:</b> {} WIB\n• <b>Status / Error:</b>\n<pre>{}</pre>\n\n<i>Mohon periksa status target service atau koneksi database Anda.</i>",
+                esc(&cfg.name),
+                grp_suffix,
+                esc(&cfg.method),
+                esc(&cfg.target_url),
+                tgt_line,
+                kode_line,
+                now_wib,
+                esc(&err_short)
             );
-            let md = format!("**âš ï¸ API Scheduler Failed**\nName: `{}`\nMessage: `{}`", cfg.name, msg);
+            let md = crate::features::core::notifications::html_to_discord_md(&html);
             let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &md).await;
         }
     }

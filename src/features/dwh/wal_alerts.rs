@@ -235,34 +235,40 @@ pub async fn evaluate_wal_schedule(state: &AppState, id: &str, force_send: bool)
     if force_send || !critical.is_empty() {
         if let Some(ch) = s.channel_ids.as_deref().filter(|c| !c.trim().is_empty()) {
             let now_wib = (chrono::Utc::now() + chrono::Duration::hours(7)).format("%Y-%m-%d %H:%M:%S WIB").to_string();
-            let header = if force_send && critical.is_empty() {
-                "🧪 [TEST NOTIFICATION] WAL Replication Status"
+            let esc = crate::features::core::notifications::escape_html;
+            let (html_hdr, md_hdr) = if force_send && critical.is_empty() {
+                ("🧪 <b>[TEST NOTIFICATION] POSTGRESQL WAL SLOTS ALERT</b>", "🧪 **[TEST] POSTGRESQL WAL SLOTS ALERT**")
             } else if !critical.is_empty() {
-                "🚨 [ALERT] PostgreSQL WAL Replication Slot Threshold Exceeded!"
+                ("🚨 <b>[ALERT] POSTGRESQL REPLICATION WAL BLOAT WARNING!</b>", "🚨 **[ALERT] POSTGRESQL REPLICATION WAL BLOAT WARNING!**")
             } else {
-                "ℹ️ [STATUS] PostgreSQL WAL Replication Status"
+                ("ℹ️ <b>[STATUS] WAL REPLICATION SLOTS OK</b>", "ℹ️ **[STATUS] WAL REPLICATION SLOTS OK**")
             };
             let target_slots: Vec<&Value> = if critical.is_empty() { slots.iter().collect() } else { critical.clone() };
-            let lines: Vec<String> = target_slots
-                .iter()
-                .map(|sl| {
-                    let st_txt = if sl["active"].as_bool().unwrap_or(false) { "ACTIVE" } else { "INACTIVE" };
-                    format!(
-                        "• {} ({}) — {} [{}]",
-                        sl["slot_name"].as_str().unwrap_or(""),
-                        sl["connection_name"].as_str().unwrap_or(""),
-                        sl["wal_retained"].as_str().unwrap_or("0"),
-                        st_txt
-                    )
-                })
-                .collect();
-            let body_txt = if lines.is_empty() { "No replication slots found.".to_string() } else { lines.join("\n") };
+            let mut html_lines = Vec::new();
+            let mut md_lines = Vec::new();
+            for sl in &target_slots {
+                let sname = sl["slot_name"].as_str().unwrap_or("");
+                let cname = sl["connection_name"].as_str().unwrap_or("");
+                let db = sl["database"].as_str().unwrap_or("-");
+                let retained = sl["wal_retained"].as_str().unwrap_or("0");
+                let st_txt = if sl["active"].as_bool().unwrap_or(false) { "ACTIVE" } else { "INACTIVE (BERBAHAYA BAGI DISK)" };
+                html_lines.push(format!(
+                    "• <b>[{}]</b> <code>{}</code> (DB: {})\n   └ WAL Retained: <b>{}</b> | Status: <b>{st_txt}</b>",
+                    esc(cname), esc(sname), esc(db), esc(retained)
+                ));
+                md_lines.push(format!(
+                    "• **[{}]** `{}` (DB: {})\n   └ WAL Retained: **{}** | Status: **{st_txt}**",
+                    cname, sname, db, retained
+                ));
+            }
+            let html_body = if html_lines.is_empty() { "Tidak ada replication slot aktif.".to_string() } else { html_lines.join("\n") };
+            let md_body = if md_lines.is_empty() { "Tidak ada replication slot aktif.".to_string() } else { md_lines.join("\n") };
             let html = format!(
-                "<b>{header}</b>\nRule: <code>{}</code> | Threshold: <b>{} MB</b>\nTime: {now_wib} | Total Slots: {}\n<pre>{body_txt}</pre>",
-                s.name, s.threshold_mb, slots.len()
+                "{html_hdr}\n\n<b>Rule:</b> {}\n<b>Threshold:</b> {} MB\n<b>Waktu:</b> {now_wib}\n\n<b>Detail Slot ({} total):</b>\n{html_body}\n\n<i>Segera periksa konektor Debezium atau bersihkan slot yang inactive agar disk PostgreSQL tidak penuh.</i>",
+                esc(&s.name), s.threshold_mb, slots.len()
             );
             let md = format!(
-                "**{header}**\nRule: `{}` | Threshold: **{} MB**\nTime: {now_wib} | Total Slots: {}\n```\n{body_txt}\n```",
+                "{md_hdr}\n\n**Rule:** {}\n**Threshold:** {} MB\n**Waktu:** {now_wib}\n\n**Detail Slot ({} total):**\n{md_body}\n\n*Segera periksa konektor Debezium atau bersihkan slot yang inactive agar disk PostgreSQL tidak penuh.*",
                 s.name, s.threshold_mb, slots.len()
             );
             let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &md).await;

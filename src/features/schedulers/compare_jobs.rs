@@ -546,19 +546,54 @@ pub async fn execute_compare_job(state: AppState, schedule_id: String) {
         }
         if !channels.is_empty() {
             let csv = channels.join(",");
-            let html = format!(
-                "<b>ðŸ“Š Schedule Compare: {}</b>\nMatch: {} | Diff: {} | Src Only: {} | Tgt Only: {}{}",
-                sched.name,
-                total_match,
-                total_diff,
-                total_src_only,
-                total_tgt_only,
-                job_err.as_deref().map(|e| format!("\nâŒ Error: <pre>{e}</pre>")).unwrap_or_default()
-            );
-            let md = format!(
-                "**ðŸ“Š Schedule Compare: {}**\nMatch: {} | Diff: {} | Src Only: {} | Tgt Only: {}",
-                sched.name, total_match, total_diff, total_src_only, total_tgt_only
-            );
+            let now_wib = (chrono::Utc::now() + chrono::Duration::hours(7)).format("%Y-%m-%d %H:%M:%S WIB").to_string();
+            let esc = crate::features::core::notifications::escape_html;
+            let html = if let Some(err) = job_err.as_deref() {
+                format!(
+                    "<b>❌ Job Fatal Error!</b>\n\n<b>Job:</b> <i>{}</i>\n<b>Run Time:</b> {}\n<b>Status:</b> ❌ ERROR\n\n<b>Error Message:</b>\n<pre>{}</pre>",
+                    esc(&sched.name),
+                    now_wib,
+                    esc(&err.chars().take(800).collect::<String>())
+                )
+            } else {
+                let has_table_err = details_arr.iter().any(|td| td.get("error").is_some());
+                let (title, status_txt) = if has_table_err {
+                    ("<b>❌ Job Finished with Errors!</b>", "❌ ERROR")
+                } else if has_diff {
+                    ("<b>🚨 Data Mismatch Detected!</b>", "⚠️ DIFF FOUND")
+                } else {
+                    ("<b>✅ All Data Match!</b>", "✅ MATCH")
+                };
+                let mut breakdown = String::new();
+                for td in details_arr.iter().take(20) {
+                    let tname = td["table"].as_str().unwrap_or("-");
+                    if let Some(e) = td.get("error").and_then(|v| v.as_str()) {
+                        breakdown.push_str(&format!("  ❌ <i>{}</i>: ERROR - {}\n", esc(tname), esc(e)));
+                    } else {
+                        let m = td["match"].as_i64().unwrap_or(0);
+                        let d = td["different"].as_i64().unwrap_or(0);
+                        let s = td["sourceOnly"].as_i64().unwrap_or(0);
+                        let g = td["targetOnly"].as_i64().unwrap_or(0);
+                        if d + s + g > 0 {
+                            breakdown.push_str(&format!("  🔴 <i>{}</i> — {d} different, {s} source-only, {g} target-only (match: {m})\n", esc(tname)));
+                        } else {
+                            breakdown.push_str(&format!("  ✅ <i>{}</i> — {m} rows match, no differences\n", esc(tname)));
+                        }
+                    }
+                }
+                if details_arr.len() > 20 {
+                    breakdown.push_str(&format!("  ... and {} more table(s)\n", details_arr.len() - 20));
+                }
+                let mut msg = format!(
+                    "{title}\n\n<b>Job:</b> <i>{}</i>\n<b>Run Time:</b> {now_wib}\n<b>Status:</b> {status_txt}\n\n<b>📊 Total Summary:</b>\n  ✅ Match: {total_match}\n  🔴 Different: {total_diff}\n  🔵 Source Only: {total_src_only}\n  🟡 Target Only: {total_tgt_only}\n\n<b>📋 Per-Table Breakdown:</b>\n{breakdown}━━━━━━━━━━━━━━━━━━━\n<i>Check the Dashboard for full details.</i>",
+                    esc(&sched.name)
+                );
+                if msg.len() > 3900 {
+                    msg = format!("{}...\n<i>(Truncated, check Dashboard)</i>", &msg[..3850]);
+                }
+                msg
+            };
+            let md = crate::features::core::notifications::html_to_discord_md(&html);
             let _ = send_notification_to_channels(&state.pg, &state.http, &csv, &html, &md).await;
         }
     }

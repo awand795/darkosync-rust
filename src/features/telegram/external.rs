@@ -207,9 +207,10 @@ pub(super) async fn external_trigger_watcher(
         return (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Watcher not found" }))).into_response();
     };
     let w = super::watchers::row_to_watcher(&row);
-    let Ok(Some(bot_row)) = sqlx::query("SELECT bot_token FROM telegram_bot_configs WHERE id = $1").bind(&w.bot_id).fetch_optional(&state.pg).await else {
+    let Ok(Some(bot_row)) = sqlx::query("SELECT name, bot_token FROM telegram_bot_configs WHERE id = $1").bind(&w.bot_id).fetch_optional(&state.pg).await else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Bot not found" }))).into_response();
     };
+    let bot_name: String = bot_row.try_get("name").unwrap_or_default();
     let bot_token: String = bot_row.try_get("bot_token").unwrap_or_default();
     let rows_arr: Vec<Value> = if let Some(a) = body.as_array() {
         a.clone()
@@ -229,17 +230,31 @@ pub(super) async fn external_trigger_watcher(
         .filter(|x| !x.is_empty())
         .map(str::to_string)
         .collect();
+    let exec_id = format!("tgw-{}", &Uuid::new_v4().to_string()[..8]);
+    let sched_label = format!("[Watcher] {}", w.name);
+    let pcol = w.phone_column_name.as_deref().unwrap_or("user_hp");
     let mut sent = 0i32;
     let mut failed = 0i32;
-    for item in &rows_arr {
+    for (idx, item) in rows_arr.iter().enumerate() {
         let Some(obj) = item.as_object() else { continue };
         let msg = render_telegram_template(&w.template_message, obj);
-        for m in &masters {
-            if let Some((cid, _)) = resolve_chat_id_for_phone(&state.pg, &w.bot_id, m).await {
-                if send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, &bot_token, &cid, &msg, 3).await == SendOutcome::Success {
+        let targets = resolve_recipient_targets(&state.pg, &w.bot_id, &w.recipient_mode, &masters, obj, pcol, idx).await;
+        for t in targets {
+            let Some(cid) = t.chat_id else {
+                let err_msg = t.error.unwrap_or_else(|| "Belum klik START pada bot Telegram ini".into());
+                failed += 1;
+                insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 0, 1, "GAGAL", &err_msg, &t.name, &t.phone, &msg).await;
+                continue;
+            };
+            match send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, &bot_token, &cid, &msg, 3).await {
+                SendOutcome::Success => {
                     sent += 1;
-                } else {
+                    let det = format!("Terkirim ke Telegram (chat_id: {cid})");
+                    insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 1, 0, "BERHASIL", &det, &t.name, &t.phone, &msg).await;
+                }
+                SendOutcome::RetryableFailure(e) | SendOutcome::PermanentFailure(e) => {
                     failed += 1;
+                    insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 0, 1, "GAGAL", &e, &t.name, &t.phone, &msg).await;
                 }
             }
         }

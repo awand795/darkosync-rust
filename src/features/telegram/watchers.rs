@@ -242,43 +242,52 @@ pub async fn execute_watcher_polling_cycle(state: &AppState, id: &str, manual: b
     let mut failed = 0i32;
     let mut new_wm = w.last_watermark.clone();
 
-    for row_map in &rows {
+    let exec_id = format!("tgw-{}", &Uuid::new_v4().to_string()[..8]);
+    let sched_label = format!("[Watcher] {}", w.name);
+    let pcol = w.phone_column_name.as_deref().unwrap_or("user_hp");
+
+    for (idx, row_map) in rows.iter().enumerate() {
         if let Some(v) = row_map.iter().find(|(k, _)| k.eq_ignore_ascii_case(wm_col)).map(|(_, v)| v) {
             new_wm = Some(db_drivers::json_scalar_to_string(v));
         }
         let msg = render_telegram_template(&w.template_message, row_map);
-        let targets: Vec<String> = if w.recipient_mode.eq_ignore_ascii_case("DYNAMIC_COLUMN") {
-            let pcol = w.phone_column_name.as_deref().unwrap_or("user_hp");
-            let rp = row_map.iter().find(|(k, _)| k.eq_ignore_ascii_case(pcol)).map(|(_, v)| db_drivers::json_scalar_to_string(v)).unwrap_or_default();
-            resolve_chat_id_for_phone(&state.pg, &w.bot_id, &rp).await.map(|x| vec![x.0]).unwrap_or_default()
-        } else {
-            let mut v = Vec::new();
-            for m in &masters {
-                if let Some((cid, _)) = resolve_chat_id_for_phone(&state.pg, &w.bot_id, m).await {
-                    v.push(cid);
-                }
-            }
-            v
-        };
-        for cid in targets {
+        let targets = resolve_recipient_targets(&state.pg, &w.bot_id, &w.recipient_mode, &masters, row_map, pcol, idx).await;
+        for t in targets {
+            let Some(cid) = t.chat_id else {
+                let err_msg = t.error.unwrap_or_else(|| "Belum klik START pada bot Telegram ini".into());
+                failed += 1;
+                insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 0, 1, "GAGAL", &err_msg, &t.name, &t.phone, &msg).await;
+                continue;
+            };
             let task = json!({
                 "id": Uuid::new_v4().to_string(),
+                "executionId": exec_id,
                 "botToken": bot_token,
                 "chatId": cid,
                 "message": msg,
                 "scheduleId": w.id,
-                "scheduleName": w.name,
+                "scheduleName": sched_label,
                 "botId": w.bot_id,
                 "botName": bot_name,
                 "triggerType": w.watcher_type,
+                "recipientName": t.name,
+                "recipientPhone": t.phone,
                 "round": 0,
             });
             if enqueue_telegram_task(&state.redis, &task).await {
                 sent += 1;
-            } else if send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, &bot_token, &cid, &msg, 3).await == SendOutcome::Success {
-                sent += 1;
             } else {
-                failed += 1;
+                match send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, &bot_token, &cid, &msg, 3).await {
+                    SendOutcome::Success => {
+                        sent += 1;
+                        let det = format!("Terkirim ke Telegram (chat_id: {cid})");
+                        insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 1, 0, "BERHASIL", &det, &t.name, &t.phone, &msg).await;
+                    }
+                    SendOutcome::RetryableFailure(e) | SendOutcome::PermanentFailure(e) => {
+                        failed += 1;
+                        insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 0, 1, "GAGAL", &e, &t.name, &t.phone, &msg).await;
+                    }
+                }
             }
         }
         if let Some(fsql) = w.flag_update_sql.as_deref().filter(|s| !s.trim().is_empty()) {

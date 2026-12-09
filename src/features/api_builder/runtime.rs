@@ -736,9 +736,19 @@ pub(super) async fn execute_endpoint_pipeline(
             if let Some(to_email) = all_params.get(em_param).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
                 let vpath = ep.verification_endpoint_path.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("/api/auth/verify-email");
                 let link = format!("{}{vpath}?token={vtok}&endpoint_id={}", _base_url.trim_end_matches('/'), ep.id);
-                let subj = ep.verification_email_subject.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Verifikasi Email Akun Anda".into());
-                let raw_tpl = ep.verification_email_template.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "<p>Klik tautan berikut untuk verifikasi: <a href='{{verification_link}}'>{{verification_link}}</a></p>".into());
-                let html = raw_tpl.replace("{{verification_link}}", &link).replace("{{email}}", to_email);
+                let rec_name = ["nama_lengkap", "nama", "name", "username"]
+                    .iter()
+                    .find_map(|k| all_params.get(*k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()))
+                    .unwrap_or("");
+                let (subj, html) = mailer::render_verification_email(
+                    ep.verification_email_subject.as_deref(),
+                    ep.verification_email_template.as_deref(),
+                    "Darkosync",
+                    rec_name,
+                    to_email,
+                    &link,
+                    &vtok,
+                );
                 let cfg_c = state.config.clone();
                 let to_c = to_email.to_string();
                 let from_ov = ep.verification_mail_from.clone();

@@ -56,9 +56,15 @@ pub async fn verify_email_get(
             let sql = format!("UPDATE {table} SET {st_col} = TRUE, {tok_col} = NULL WHERE {tok_col} = '{safe_tok}'");
             if let Ok(cnt) = db_drivers::execute_statement(&spec, &state.ssh, &sql).await {
                 if cnt > 0 {
+                    let success_url: Option<String> = r.try_get("verification_success_url").ok().flatten();
                     return (
                         StatusCode::OK,
-                        Html("<html><body style='font-family:sans-serif;text-align:center;padding:48px'><h2>Verifikasi Email Berhasil!</h2><p>Akun Anda telah aktif dan siap digunakan untuk login.</p></body></html>".to_string()),
+                        Html(crate::infra::mailer::render_verify_landing_page(
+                            true,
+                            "Verifikasi Email Berhasil!",
+                            "Akun Anda telah aktif dan siap digunakan untuk login.",
+                            success_url.as_deref(),
+                        )),
                     );
                 }
             }
@@ -67,7 +73,12 @@ pub async fn verify_email_get(
 
     (
         StatusCode::OK,
-        Html("<html><body style='font-family:sans-serif;text-align:center;padding:48px'><h2>Token Tidak Valid / Sudah Digunakan</h2><p>Silakan minta ulang email verifikasi.</p></body></html>".to_string()),
+        Html(crate::infra::mailer::render_verify_landing_page(
+            false,
+            "Token Tidak Valid / Sudah Digunakan",
+            "Silakan minta ulang email verifikasi melalui aplikasi.",
+            None,
+        )),
     )
 }
 
@@ -84,7 +95,7 @@ pub async fn resend_verification_post(
     }
     let eid = body.get("endpoint_id").and_then(|v| v.as_str()).unwrap_or("").trim();
     let row_opt = sqlx::query(
-        "SELECT connection_id, verification_user_table, verification_token_column, verification_status_column, email_param FROM api_endpoints WHERE ($1 <> '' AND id = $1) OR enable_email_verification = TRUE LIMIT 1",
+        "SELECT id, connection_id, verification_user_table, verification_token_column, verification_status_column, email_param, verification_mail_from, verification_email_subject, verification_email_template, verification_endpoint_path FROM api_endpoints WHERE ($1 <> '' AND id = $1) OR enable_email_verification = TRUE LIMIT 1",
     )
     .bind(eid)
     .fetch_optional(&state.pg)
@@ -93,23 +104,35 @@ pub async fn resend_verification_post(
     .flatten();
 
     if let Some(r) = row_opt {
+        let ep_id: String = r.try_get("id").unwrap_or_default();
         let conn_id: String = r.try_get("connection_id").unwrap_or_default();
         let table: String = r.try_get::<Option<String>, _>("verification_user_table").ok().flatten().unwrap_or_default();
         let tok_col: String = r.try_get::<Option<String>, _>("verification_token_column").ok().flatten().unwrap_or_else(|| "verification_token".to_string());
         let email_col: String = r.try_get::<Option<String>, _>("email_param").ok().flatten().unwrap_or_else(|| "email".to_string());
+        let mail_from: Option<String> = r.try_get("verification_mail_from").ok().flatten();
+        let mail_subj: Option<String> = r.try_get("verification_email_subject").ok().flatten();
+        let mail_tpl: Option<String> = r.try_get("verification_email_template").ok().flatten();
+        let vpath: String = r.try_get::<Option<String>, _>("verification_endpoint_path").ok().flatten().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "/api/auth/verify-email".into());
         if !table.trim().is_empty() {
             if let Ok(spec) = db_drivers::load_conn_spec_by_id(&state.pg, &conn_id).await {
                 let new_tok = format!("{}{}", Uuid::new_v4().to_string().replace('-', ""), Uuid::new_v4().to_string().replace('-', ""));
                 let sql = format!("UPDATE {table} SET {tok_col} = '{new_tok}' WHERE LOWER({email_col}) = LOWER('{}')", email.replace('\'', "''"));
                 let _ = db_drivers::execute_statement(&spec, &state.ssh, &sql).await;
                 let base_url = state.config.public_backend_url.trim_end_matches('/');
-                let verify_link = format!("{base_url}/api/auth/verify-email?token={new_tok}");
+                let verify_link = format!("{base_url}{vpath}?token={new_tok}&endpoint_id={ep_id}");
+                let (subj, html) = crate::infra::mailer::render_verification_email(
+                    mail_subj.as_deref(),
+                    mail_tpl.as_deref(),
+                    "Darkosync",
+                    "",
+                    email,
+                    &verify_link,
+                    &new_tok,
+                );
                 let cfg_c = state.config.clone();
                 let to_c = email.to_string();
-                let link_c = verify_link.clone();
                 tokio::spawn(async move {
-                    let html = format!("<h3>Verifikasi Email Darkosync</h3><p>Klik link berikut untuk verifikasi akun Anda:</p><p><a href='{link_c}'>{link_c}</a></p>");
-                    if let Err(e) = crate::infra::mailer::send_html_email(&cfg_c, &to_c, "Verifikasi Email", &html, None).await {
+                    if let Err(e) = crate::infra::mailer::send_html_email(&cfg_c, &to_c, &subj, &html, mail_from.as_deref()).await {
                         tracing::warn!("SMTP verification email failed for {to_c}: {e}");
                     }
                 });
@@ -208,12 +231,11 @@ pub async fn forgot_password(
         );
     }
 
+    let (subj, html) = crate::infra::mailer::render_otp_email(None, None, "Darkosync", "", email, &otp, "15 menit");
     let cfg_c = state.config.clone();
     let to_c = email.to_string();
-    let otp_c = otp.clone();
     tokio::spawn(async move {
-        let html = format!("<h3>Kode OTP Reset Password</h3><p>Kode OTP Anda adalah: <strong style='font-size:20px'>{otp_c}</strong></p><p>Berlaku selama 15 menit.</p>");
-        if let Err(e) = crate::infra::mailer::send_html_email(&cfg_c, &to_c, "Kode OTP Reset Password", &html, None).await {
+        if let Err(e) = crate::infra::mailer::send_html_email(&cfg_c, &to_c, &subj, &html, None).await {
             tracing::warn!("SMTP OTP email failed for {to_c}: {e}");
         }
     });

@@ -181,7 +181,8 @@ pub(super) async fn telegram_queue_loop(state: AppState) {
             }
             match send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, tok, cid, msg, 5).await {
                 SendOutcome::Success => {
-                    record_tg_worker_log(&state.pg, &task, "BERHASIL", "Sent via worker").await;
+                    let det = format!("Terkirim ke Telegram (chat_id: {cid})");
+                    record_tg_worker_log(&state.pg, &task, "BERHASIL", &det).await;
                 }
                 SendOutcome::RetryableFailure(err) => {
                     schedule_telegram_retry_or_dlq(&state.pg, &state.redis, task, &err).await;

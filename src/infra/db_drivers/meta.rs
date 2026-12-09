@@ -124,7 +124,22 @@ pub async fn list_tables(
         "postgresql" => {
             let pool = connect_pg(spec, ssh_mgr).await?;
             let rows = sqlx::query(
-                "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = $1 AND table_type = 'BASE TABLE' AND table_name NOT LIKE 'excel_import_%' ORDER BY table_name",
+                r#"
+                SELECT table_name, table_type FROM (
+                    SELECT table_name,
+                           CASE WHEN table_type = 'BASE TABLE' THEN 'TABLE' ELSE table_type END AS table_type
+                    FROM information_schema.tables
+                    WHERE table_schema = $1
+                      AND table_type IN ('BASE TABLE', 'VIEW')
+                      AND LOWER(table_name) NOT LIKE 'excel_import_%'
+                    UNION ALL
+                    SELECT matviewname AS table_name, 'MATERIALIZED VIEW' AS table_type
+                    FROM pg_matviews
+                    WHERE schemaname = $1
+                      AND LOWER(matviewname) NOT LIKE 'excel_import_%'
+                ) t
+                ORDER BY table_name
+                "#,
             )
             .bind(&eff_schema)
             .fetch_all(&pool)
@@ -133,17 +148,23 @@ pub async fn list_tables(
             Ok(rows
                 .into_iter()
                 .map(|r| {
-                    json!({
+                    let ttype = r.try_get::<String, _>("table_type").unwrap_or_else(|_| "TABLE".into());
+                    let is_sys = ttype.starts_with("SYSTEM");
+                    let mut obj = json!({
                         "name": r.try_get::<String, _>("table_name").unwrap_or_default(),
-                        "type": r.try_get::<String, _>("table_type").unwrap_or_default()
-                    })
+                        "type": ttype
+                    });
+                    if is_sys {
+                        obj["isSystem"] = json!(true);
+                    }
+                    obj
                 })
                 .collect())
         }
         "mysql" | "mariadb" => {
             let pool = connect_mysql(spec, ssh_mgr).await?;
             let rows = sqlx::query(
-                "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = ? AND table_type = 'BASE TABLE' AND table_name NOT LIKE 'excel_import_%' ORDER BY table_name",
+                "SELECT table_name, CASE WHEN table_type = 'BASE TABLE' THEN 'TABLE' ELSE table_type END AS table_type FROM information_schema.tables WHERE table_schema = ? AND table_type IN ('BASE TABLE', 'VIEW', 'SYSTEM VIEW') AND LOWER(table_name) NOT LIKE 'excel_import_%' ORDER BY table_name",
             )
             .bind(&eff_schema)
             .fetch_all(&pool)
@@ -152,26 +173,47 @@ pub async fn list_tables(
             Ok(rows
                 .into_iter()
                 .map(|r| {
-                    json!({
+                    let ttype = r.try_get::<String, _>("table_type").unwrap_or_else(|_| "TABLE".into());
+                    let is_sys = ttype.starts_with("SYSTEM");
+                    let mut obj = json!({
                         "name": r.try_get::<String, _>("table_name").unwrap_or_default(),
-                        "type": r.try_get::<String, _>("table_type").unwrap_or_default()
-                    })
+                        "type": ttype
+                    });
+                    if is_sys {
+                        obj["isSystem"] = json!(true);
+                    }
+                    obj
                 })
                 .collect())
         }
         "clickhouse" => {
-            let safe_schema = eff_schema.replace('\'', "");
+            let safe_schema = eff_schema.replace('\'', "''");
             let sql = format!(
-                "SELECT name, engine FROM system.tables WHERE database = '{safe_schema}' AND engine NOT LIKE '%View%' AND name NOT LIKE 'excel_import_%' ORDER BY name"
+                "SELECT name, engine FROM system.tables WHERE database = '{safe_schema}' AND lower(name) NOT LIKE 'excel_import_%' ORDER BY name"
             );
             let val = clickhouse_query_json(spec, ssh_mgr, &sql).await?;
             let mut out = Vec::new();
             if let Some(arr) = val["data"].as_array() {
                 for r in arr {
-                    out.push(json!({
+                    let engine = r["engine"].as_str().unwrap_or("");
+                    let elow = engine.to_ascii_lowercase();
+                    let (ttype, is_sys) = if elow.contains("materializedview") {
+                        ("MATERIALIZED VIEW", false)
+                    } else if elow.contains("view") {
+                        ("VIEW", false)
+                    } else if elow.contains("system") {
+                        ("SYSTEM TABLE", true)
+                    } else {
+                        ("TABLE", false)
+                    };
+                    let mut obj = json!({
                         "name": r["name"].as_str().unwrap_or_default(),
-                        "type": r["engine"].as_str().unwrap_or("TABLE")
-                    }));
+                        "type": ttype
+                    });
+                    if is_sys {
+                        obj["isSystem"] = json!(true);
+                    }
+                    out.push(obj);
                 }
             }
             Ok(out)
@@ -180,7 +222,7 @@ pub async fn list_tables(
             let mut client = connect_mssql(spec, ssh_mgr).await?;
             let mut stream = client
                 .query(
-                    "SELECT TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = @P1 AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME NOT LIKE 'excel_import_%' ORDER BY TABLE_NAME",
+                    "SELECT TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN 'TABLE' ELSE TABLE_TYPE END AS TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = @P1 AND TABLE_TYPE IN ('BASE TABLE', 'VIEW') AND LOWER(TABLE_NAME) NOT LIKE 'excel_import_%' ORDER BY TABLE_NAME",
                     &[&eff_schema.as_str()],
                 )
                 .await
@@ -188,10 +230,15 @@ pub async fn list_tables(
                 .into_row_stream();
             let mut out = Vec::new();
             while let Some(row) = stream.try_next().await.map_err(|e| format!("{e}"))? {
-                out.push(json!({
+                let ttype = row.get::<&str, _>(1).unwrap_or("TABLE");
+                let mut obj = json!({
                     "name": row.get::<&str, _>(0).unwrap_or_default(),
-                    "type": row.get::<&str, _>(1).unwrap_or("BASE TABLE")
-                }));
+                    "type": ttype
+                });
+                if ttype.starts_with("SYSTEM") {
+                    obj["isSystem"] = json!(true);
+                }
+                out.push(obj);
             }
             Ok(out)
         }

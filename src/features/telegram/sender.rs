@@ -357,32 +357,249 @@ pub async fn schedule_telegram_retry_or_dlq(
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct RecipientTarget {
+    pub chat_id: Option<String>,
+    pub name: String,
+    pub phone: String,
+    pub error: Option<String>,
+}
+
+pub fn looks_like_phone_number(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.starts_with('-') {
+        return false;
+    }
+    let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return false;
+    }
+    t.starts_with('+')
+        || digits.starts_with("08")
+        || (digits.starts_with("62") && digits.len() >= 10)
+        || digits.len() > 11
+}
+
+pub async fn insert_telegram_log(
+    pg: &PgPool,
+    execution_id: &str,
+    schedule_id: Option<&str>,
+    schedule_name: Option<&str>,
+    bot_id: &str,
+    bot_name: &str,
+    trigger_type: &str,
+    total_rows: i32,
+    messages_sent: i32,
+    messages_failed: i32,
+    status: &str,
+    details: &str,
+    recipient_name: &str,
+    recipient_phone: &str,
+    message_text: &str,
+) -> String {
+    let log_id = Uuid::new_v4().to_string();
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO telegram_logs (
+            id, execution_id, schedule_id, schedule_name, bot_id, bot_name, trigger_type,
+            total_rows, messages_sent, messages_failed, status, details,
+            recipient_name, recipient_phone, message_text, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,CURRENT_TIMESTAMP)
+        "#,
+    )
+    .bind(&log_id)
+    .bind(execution_id)
+    .bind(schedule_id)
+    .bind(schedule_name)
+    .bind(bot_id)
+    .bind(bot_name)
+    .bind(trigger_type)
+    .bind(total_rows)
+    .bind(messages_sent)
+    .bind(messages_failed)
+    .bind(status)
+    .bind(details)
+    .bind(recipient_name)
+    .bind(recipient_phone)
+    .bind(message_text)
+    .execute(pg)
+    .await;
+    log_id
+}
+
 pub async fn resolve_chat_id_for_phone(pg: &PgPool, bot_id: &str, phone_or_chat: &str) -> Option<(String, String)> {
     let trimmed = phone_or_chat.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with('-') || trimmed.chars().all(|c| c.is_ascii_digit()) {
-        // Could be chat_id directly or phone number: check DB contacts first
-        let candidates = normalize_phone_candidates(trimmed);
-        let rows = sqlx::query(
-            "SELECT chat_id, COALESCE(first_name,'') || ' ' || COALESCE(last_name,'') AS full_name, phone_number FROM telegram_contacts WHERE bot_id = $1 AND is_active = TRUE",
-        )
-        .bind(bot_id)
-        .fetch_all(pg)
-        .await
-        .unwrap_or_default();
-        for r in &rows {
-            let cid: String = r.try_get("chat_id").unwrap_or_default();
-            let phone: String = r.try_get::<Option<String>, _>("phone_number").ok().flatten().unwrap_or_default();
-            let fname: String = r.try_get::<Option<String>, _>("full_name").ok().flatten().unwrap_or_default();
-            if cid == trimmed || candidates.iter().any(|c| !phone.is_empty() && normalize_phone_candidates(&phone).contains(c)) {
-                return Some((cid, fname.trim().to_string()));
-            }
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    let candidates = normalize_phone_candidates(&digits);
+    let rows = sqlx::query(
+        "SELECT id, chat_id, COALESCE(first_name,'') || ' ' || COALESCE(last_name,'') AS full_name, phone_number FROM telegram_contacts WHERE bot_id = $1 AND is_active = TRUE",
+    )
+    .bind(bot_id)
+    .fetch_all(pg)
+    .await
+    .unwrap_or_default();
+    for r in &rows {
+        let id: String = r.try_get("id").unwrap_or_default();
+        let cid: String = r.try_get("chat_id").unwrap_or_default();
+        let phone: String = r.try_get::<Option<String>, _>("phone_number").ok().flatten().unwrap_or_default();
+        let fname: String = r.try_get::<Option<String>, _>("full_name").ok().flatten().unwrap_or_default();
+        if id == trimmed
+            || cid == trimmed
+            || (!candidates.is_empty() && !phone.is_empty() && candidates.iter().any(|c| normalize_phone_candidates(&phone).contains(c)))
+        {
+            let clean_name = if fname.trim().is_empty() { cid.clone() } else { fname.trim().to_string() };
+            return Some((cid, clean_name));
         }
+    }
+    if (trimmed.starts_with('-') && trimmed[1..].chars().all(|c| c.is_ascii_digit()))
+        || (trimmed.chars().all(|c| c.is_ascii_digit()) && !looks_like_phone_number(trimmed))
+    {
         return Some((trimmed.to_string(), trimmed.to_string()));
     }
     None
+}
+
+fn extract_row_user_label(row: &Map<String, Value>, idx: usize) -> String {
+    for key in ["user_name", "nama", "customer", "name"] {
+        if let Some(v) = row.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| db_drivers::json_scalar_to_string(v)) {
+            if !v.trim().is_empty() {
+                return v.trim().to_string();
+            }
+        }
+    }
+    format!("Row {}", idx + 1)
+}
+
+pub async fn resolve_recipient_targets(
+    pg: &PgPool,
+    bot_id: &str,
+    recipient_mode: &str,
+    master_ids: &[String],
+    row: &Map<String, Value>,
+    phone_col: &str,
+    row_idx: usize,
+) -> Vec<RecipientTarget> {
+    let rows = sqlx::query(
+        "SELECT id, chat_id, COALESCE(first_name,'') || ' ' || COALESCE(last_name,'') AS full_name, phone_number FROM telegram_contacts WHERE bot_id = $1 AND is_active = TRUE",
+    )
+    .bind(bot_id)
+    .fetch_all(pg)
+    .await
+    .unwrap_or_default();
+
+    let find_contact = |needle: &str| -> Option<(String, String, String)> {
+        let t = needle.trim();
+        let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+        let cands = normalize_phone_candidates(&digits);
+        for r in &rows {
+            let id: String = r.try_get("id").unwrap_or_default();
+            let cid: String = r.try_get("chat_id").unwrap_or_default();
+            let phone: String = r.try_get::<Option<String>, _>("phone_number").ok().flatten().unwrap_or_default();
+            let fname: String = r.try_get::<Option<String>, _>("full_name").ok().flatten().unwrap_or_default();
+            if id == t
+                || cid == t
+                || (!cands.is_empty() && !phone.is_empty() && cands.iter().any(|c| normalize_phone_candidates(&phone).contains(c)))
+            {
+                let disp = if fname.trim().is_empty() { cid.clone() } else { fname.trim().to_string() };
+                return Some((cid, disp, phone));
+            }
+        }
+        None
+    };
+
+    if recipient_mode.eq_ignore_ascii_case("DYNAMIC_COLUMN") {
+        let raw_val = row
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(phone_col))
+            .map(|(_, v)| db_drivers::json_scalar_to_string(v))
+            .unwrap_or_default();
+        let user_label = extract_row_user_label(row, row_idx);
+        let parts: Vec<String> = raw_val
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if parts.is_empty() {
+            return vec![RecipientTarget {
+                chat_id: None,
+                name: user_label,
+                phone: "-".into(),
+                error: Some("Nomor HP kosong di data view".into()),
+            }];
+        }
+        return parts
+            .into_iter()
+            .map(|p| {
+                if let Some((cid, cname, cphone)) = find_contact(&p) {
+                    RecipientTarget {
+                        chat_id: Some(cid),
+                        name: if cname.is_empty() { user_label.clone() } else { cname },
+                        phone: if cphone.is_empty() { p } else { cphone },
+                        error: None,
+                    }
+                } else if (p.starts_with('-') && p[1..].chars().all(|c| c.is_ascii_digit()))
+                    || (p.chars().all(|c| c.is_ascii_digit()) && !looks_like_phone_number(&p))
+                {
+                    RecipientTarget {
+                        chat_id: Some(p.clone()),
+                        name: user_label.clone(),
+                        phone: p,
+                        error: None,
+                    }
+                } else {
+                    RecipientTarget {
+                        chat_id: None,
+                        name: user_label.clone(),
+                        phone: p,
+                        error: Some("Belum klik START pada bot Telegram ini".into()),
+                    }
+                }
+            })
+            .collect();
+    }
+
+    if master_ids.is_empty() {
+        return vec![RecipientTarget {
+            chat_id: None,
+            name: "Master Mode".into(),
+            phone: "-".into(),
+            error: Some("Tidak ada penerima master yang dipilih".into()),
+        }];
+    }
+    master_ids
+        .iter()
+        .map(|m| {
+            let t = m.trim();
+            if let Some((cid, cname, cphone)) = find_contact(t) {
+                RecipientTarget {
+                    chat_id: Some(cid),
+                    name: cname,
+                    phone: if cphone.is_empty() { "-".into() } else { cphone },
+                    error: None,
+                }
+            } else if (t.starts_with('-') && t[1..].chars().all(|c| c.is_ascii_digit()))
+                || (t.chars().all(|c| c.is_ascii_digit()) && !looks_like_phone_number(t))
+            {
+                RecipientTarget {
+                    chat_id: Some(t.to_string()),
+                    name: format!("Direct: {t}"),
+                    phone: "-".into(),
+                    error: None,
+                }
+            } else {
+                RecipientTarget {
+                    chat_id: None,
+                    name: format!("Master ({t})"),
+                    phone: t.to_string(),
+                    error: Some("Belum klik START pada bot Telegram ini".into()),
+                }
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -432,47 +649,55 @@ pub async fn execute_send_job(
     let mut last_phone = String::new();
     let mut last_msg = String::new();
 
+    let mut any_queued = false;
     for (idx, row) in rows.iter().enumerate() {
         let msg = render_telegram_template(&req.template_message, row);
         last_msg = msg.clone();
 
-        let targets: Vec<(String, String, String)> = if req.recipient_mode.eq_ignore_ascii_case("DYNAMIC_COLUMN") {
-            let raw_phone = row
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&req.phone_column_name))
-                .map(|(_, v)| db_drivers::json_scalar_to_string(v))
-                .unwrap_or_default();
-            if raw_phone.trim().is_empty() {
-                vec![]
-            } else if let Some((cid, name)) = resolve_chat_id_for_phone(pg, &bot_id, &raw_phone).await {
-                vec![(cid, name, raw_phone)]
-            } else {
-                vec![]
-            }
-        } else {
-            let mut list = Vec::new();
-            for m in &req.master_recipient_ids {
-                if let Some((cid, name)) = resolve_chat_id_for_phone(pg, &bot_id, m).await {
-                    list.push((cid, name, m.clone()));
-                }
-            }
-            list
-        };
+        let targets = resolve_recipient_targets(
+            pg,
+            &bot_id,
+            &req.recipient_mode,
+            &req.master_recipient_ids,
+            row,
+            &req.phone_column_name,
+            idx,
+        )
+        .await;
 
-        if targets.is_empty() {
-            failed += 1;
-            details.push(json!({
-                "row_index": idx,
-                "recipient": "",
-                "status": "GAGAL",
-                "error": "No valid recipient resolved"
-            }));
-            continue;
-        }
+        for t in targets {
+            last_recipient = t.name.clone();
+            last_phone = t.phone.clone();
+            let Some(chat_id) = t.chat_id else {
+                let err_msg = t.error.unwrap_or_else(|| "Belum klik START pada bot Telegram ini".into());
+                failed += 1;
+                details.push(json!({
+                    "row_index": idx,
+                    "recipient": t.phone,
+                    "status": "GAGAL",
+                    "error": err_msg
+                }));
+                insert_telegram_log(
+                    pg,
+                    &execution_id,
+                    req.schedule_id.as_deref(),
+                    req.schedule_name.as_deref(),
+                    &bot_id,
+                    &bot_name,
+                    &req.trigger_type,
+                    1,
+                    0,
+                    1,
+                    "GAGAL",
+                    &err_msg,
+                    &t.name,
+                    &t.phone,
+                    &msg,
+                )
+                .await;
+                continue;
+            };
 
-        for (chat_id, rname, rphone) in targets {
-            last_recipient = rname.clone();
-            last_phone = rphone.clone();
             let mut queued = false;
             if let Some(rc) = redis {
                 let task = json!({
@@ -486,18 +711,19 @@ pub async fn execute_send_job(
                     "botId": bot_id,
                     "botName": bot_name,
                     "triggerType": req.trigger_type,
-                    "recipientName": rname,
-                    "recipientPhone": rphone,
+                    "recipientName": t.name,
+                    "recipientPhone": t.phone,
                     "round": 0,
                     "queuedAt": Utc::now().to_rfc3339(),
                 });
                 queued = enqueue_telegram_task(rc, &task).await;
             }
             if queued {
+                any_queued = true;
                 sent += 1;
                 details.push(json!({
                     "row_index": idx,
-                    "recipient": rphone,
+                    "recipient": t.phone,
                     "chat_id": chat_id,
                     "status": "BERHASIL",
                     "error": null
@@ -506,23 +732,60 @@ pub async fn execute_send_job(
                 match send_telegram_message_with_outcome(http, limiter, &bot_token, &chat_id, &msg, 3).await {
                     SendOutcome::Success => {
                         sent += 1;
+                        let det = format!("Terkirim ke Telegram (chat_id: {chat_id})");
                         details.push(json!({
                             "row_index": idx,
-                            "recipient": rphone,
+                            "recipient": t.phone,
                             "chat_id": chat_id,
                             "status": "BERHASIL",
                             "error": null
                         }));
+                        insert_telegram_log(
+                            pg,
+                            &execution_id,
+                            req.schedule_id.as_deref(),
+                            req.schedule_name.as_deref(),
+                            &bot_id,
+                            &bot_name,
+                            &req.trigger_type,
+                            1,
+                            1,
+                            0,
+                            "BERHASIL",
+                            &det,
+                            &t.name,
+                            &t.phone,
+                            &msg,
+                        )
+                        .await;
                     }
                     SendOutcome::RetryableFailure(e) | SendOutcome::PermanentFailure(e) => {
                         failed += 1;
                         details.push(json!({
                             "row_index": idx,
-                            "recipient": rphone,
+                            "recipient": t.phone,
                             "chat_id": chat_id,
                             "status": "GAGAL",
                             "error": e
                         }));
+                        insert_telegram_log(
+                            pg,
+                            &execution_id,
+                            req.schedule_id.as_deref(),
+                            req.schedule_name.as_deref(),
+                            &bot_id,
+                            &bot_name,
+                            &req.trigger_type,
+                            1,
+                            0,
+                            1,
+                            "GAGAL",
+                            &e,
+                            &t.name,
+                            &t.phone,
+                            &msg,
+                        )
+                        .await;
                     }
                 }
             }
@@ -539,34 +802,27 @@ pub async fn execute_send_job(
         "GAGAL"
     };
 
-    let log_id = Uuid::new_v4().to_string();
-    let details_json = serde_json::to_string(&details).unwrap_or_else(|_| "[]".into());
-    let _ = sqlx::query(
-        r#"
-        INSERT INTO telegram_logs (
-            id, execution_id, schedule_id, schedule_name, bot_id, bot_name, trigger_type,
-            total_rows, messages_sent, messages_failed, status, details,
-            recipient_name, recipient_phone, message_text, created_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,CURRENT_TIMESTAMP)
-        "#,
-    )
-    .bind(&log_id)
-    .bind(&execution_id)
-    .bind(&req.schedule_id)
-    .bind(&req.schedule_name)
-    .bind(&bot_id)
-    .bind(&bot_name)
-    .bind(&req.trigger_type)
-    .bind(rows.len() as i32)
-    .bind(sent)
-    .bind(failed)
-    .bind(status)
-    .bind(&details_json)
-    .bind(&last_recipient)
-    .bind(&last_phone)
-    .bind(&last_msg)
-    .execute(pg)
-    .await;
+    let mut log_id = execution_id.clone();
+    if rows.is_empty() || (!any_queued && sent == 0 && failed == 0) {
+        log_id = insert_telegram_log(
+            pg,
+            &execution_id,
+            req.schedule_id.as_deref(),
+            req.schedule_name.as_deref(),
+            &bot_id,
+            &bot_name,
+            &req.trigger_type,
+            rows.len() as i32,
+            0,
+            0,
+            "BERHASIL",
+            "Query dieksekusi berhasil, namun tidak ada baris data (0 baris). Tidak ada pesan yang dikirim.",
+            "-",
+            "-",
+            "-",
+        )
+        .await;
+    }
 
     Ok(json!({
         "id": log_id,
