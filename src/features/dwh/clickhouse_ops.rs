@@ -155,6 +155,9 @@ pub(super) async fn delete_pipeline_group(
                         active_tbls.extend(extract_query_tables(&q));
                     }
                     if !active_tbls.is_empty() {
+                        if db_drivers::normalized_driver(&src_spec.db_type) == "postgresql" {
+                            active_tbls.insert("public._dbz_heartbeat".to_string());
+                        }
                         if let Ok(cfg_resp) = state.http.get(format!("{base}/connectors/{shared_conn}/config")).send().await {
                             if let Ok(mut cfg) = cfg_resp.json::<Value>().await {
                                 let csv = active_tbls.into_iter().collect::<Vec<_>>().join(",");
@@ -496,6 +499,9 @@ pub(super) async fn rename_pipeline(
                                     if let Ok(resp) = state.http.get(format!("{base_dbz}/connectors/{old_sink}/config")).send().await {
                                         if resp.status().is_success() {
                                             if let Ok(mut cfg) = resp.json::<Value>().await {
+                                                if let Some(obj) = cfg.as_object_mut() {
+                                                    obj.remove("name");
+                                                }
                                                 if let Some(tmap) = cfg["topic2TableMap"].as_str() {
                                                     cfg["topic2TableMap"] = Value::String(tmap.replace(&format!("={old_tbl}"), &format!("={new_clean}")));
                                                 }

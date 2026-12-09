@@ -396,9 +396,24 @@ async fn run_compare_internal(
     let table_name = body.get("tableName").and_then(|v| v.as_str());
     let custom_src = body.get("customQuerySource").and_then(|v| v.as_str());
     let custom_tgt = body.get("customQueryTarget").and_then(|v| v.as_str());
-    let pks = str_list(body, "primaryKeys");
+    let mut pks = str_list(body, "primaryKeys");
     let excludes = str_list(body, "excludeColumns");
     let sorts = str_list(body, "sortColumns");
+    if pks.is_empty() {
+        if let Some(tbl) = table_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(auto_pks) = db_drivers::get_primary_keys(&src_spec, &state.ssh, &src_spec.schema, tbl).await {
+                if !auto_pks.is_empty() {
+                    pks = auto_pks;
+                }
+            }
+        }
+    }
+    if pks.is_empty() && !sorts.is_empty() {
+        pks = sorts.clone();
+    }
+    if limit_override.is_some() && pks.is_empty() && sorts.is_empty() {
+        return Err("primaryKeys atau sortColumns wajib diisi untuk compare-batch.".to_string());
+    }
     let return_matched = body
         .get("returnMatchedRows")
         .and_then(|v| v.as_bool())
@@ -571,7 +586,8 @@ async fn compare_batch(State(state): State<AppState>, Json(body): Json<Value>) -
 
     match run_compare_internal(&state, &body, Some((batch_size, offset))).await {
         Ok((out, src_spec, tgt_spec)) => {
-            let has_more = out.total_source_rows >= batch_size || out.total_target_rows >= batch_size;
+            let eff_limit = batch_size.min(3000);
+            let has_more = out.total_source_rows >= eff_limit;
             let mut resp = json!({
                 "columns": out.columns,
                 "rows": out.rows,
@@ -580,7 +596,7 @@ async fn compare_batch(State(state): State<AppState>, Json(body): Json<Value>) -
                 "sourceOnlyCount": out.source_only_count,
                 "targetOnlyCount": out.target_only_count,
                 "hasMore": has_more,
-                "nextOffset": offset + batch_size,
+                "nextOffset": offset + out.total_source_rows,
                 "sourceBatchRows": out.total_source_rows,
                 "targetBatchRows": out.total_target_rows,
                 "elapsedMs": started.elapsed().as_millis() as i64
@@ -760,13 +776,17 @@ async fn schema_compare_all(
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": true, "message": e }))),
     };
 
-    let src_tables = db_drivers::list_tables(&src_spec, &state.ssh, &src_spec.schema)
-        .await
-        .unwrap_or_default();
-    let tgt_tables = db_drivers::list_tables(&tgt_spec, &state.ssh, &tgt_spec.schema)
-        .await
-        .unwrap_or_default();
+    let src_tables = match db_drivers::list_tables(&src_spec, &state.ssh, &src_spec.schema).await {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": true, "message": e }))),
+    };
+    let tgt_tables = match db_drivers::list_tables(&tgt_spec, &state.ssh, &tgt_spec.schema).await {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": true, "message": e }))),
+    };
 
+    let src_set: HashSet<String> = src_tables.iter().filter_map(|i| i.get("name").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase())).collect();
+    let tgt_set: HashSet<String> = tgt_tables.iter().filter_map(|i| i.get("name").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase())).collect();
     let mut names = Vec::new();
     let mut seen = HashSet::new();
     for item in src_tables.iter().chain(tgt_tables.iter()) {
@@ -779,8 +799,17 @@ async fn schema_compare_all(
 
     let mut results = Vec::new();
     for t in names {
-        if let Ok(r) = engine::schema_compare_table(&src_spec, &tgt_spec, &state.ssh, &t).await {
-            results.push(r);
+        let lower = t.to_ascii_lowercase();
+        let in_src = src_set.contains(&lower);
+        let in_tgt = tgt_set.contains(&lower);
+        if in_src && !in_tgt {
+            results.push(json!({ "tableName": t, "status": "SOURCE_ONLY", "columns": [] }));
+        } else if !in_src && in_tgt {
+            results.push(json!({ "tableName": t, "status": "TARGET_ONLY", "columns": [] }));
+        } else if let Ok(r) = engine::schema_compare_table(&src_spec, &tgt_spec, &state.ssh, &t).await {
+            if let Ok(v) = serde_json::to_value(r) {
+                results.push(v);
+            }
         }
     }
     (StatusCode::OK, Json(json!(results)))
@@ -906,6 +935,7 @@ async fn excel_upload(State(state): State<AppState>, mut multipart: Multipart) -
             .collect();
         let ins_sql = format!("INSERT INTO {qual} ({}) VALUES {}", col_list.join(", "), vals.join(", "));
         if let Err(e) = db_drivers::execute_statement(&spec, &state.ssh, &ins_sql).await {
+            let _ = db_drivers::execute_statement(&spec, &state.ssh, &format!("DROP TABLE IF EXISTS {qual}")).await;
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": e })));
         }
     }

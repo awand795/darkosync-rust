@@ -258,7 +258,7 @@ pub async fn run_telegram_schedule_now(state: &AppState, id: &str) -> Result<Val
                 vw.to_string()
             };
             let mut conds = Vec::new();
-            if let Some(fs) = s.filter_schedule.as_deref().filter(|x| !x.is_empty()) {
+            if let Some(fs) = s.filter_schedule.as_deref().filter(|x| !x.is_empty() && !x.eq_ignore_ascii_case("ALL")) {
                 conds.push(format!("schedule = '{}'", fs.replace('\'', "''")));
             }
             if let Some(fk) = s.filter_kode_notifikasi.as_deref().filter(|x| !x.is_empty()) {
@@ -298,11 +298,18 @@ pub async fn run_telegram_schedule_now(state: &AppState, id: &str) -> Result<Val
     let rc = if state.config.scheduling_enabled { Some(&state.redis) } else { None };
     let res = execute_send_job(&state.pg, &state.http, &state.ssh, &state.tg_rate_limiter, rc, req).await;
     let (st_str, msg_str) = match &res {
-        Ok(v) => (v["status"].as_str().unwrap_or("BERHASIL").to_string(), "Executed".to_string()),
+        Ok(v) => {
+            let st = v["status"].as_str().unwrap_or("BERHASIL").to_string();
+            let det = v["details"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Terkirim: {}, Gagal: {}", v["sentCount"].as_i64().unwrap_or(0), v["failedCount"].as_i64().unwrap_or(0)));
+            (st, det)
+        }
         Err(e) => ("GAGAL".to_string(), e.clone()),
     };
     let _ = sqlx::query(
-        "UPDATE telegram_schedules SET last_run_at=CURRENT_TIMESTAMP, last_run_status=$2, last_run_message=$3 WHERE id=$1",
+        "UPDATE telegram_schedules SET last_run_at=CURRENT_TIMESTAMP, last_run_status=$2, last_run_message=$3, updated_at=CURRENT_TIMESTAMP WHERE id=$1",
     )
     .bind(id)
     .bind(&st_str)

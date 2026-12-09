@@ -490,12 +490,24 @@ pub async fn execute_endpoint_push_by_id(state: &AppState, id: &str) {
 pub async fn execute_endpoint_push(
     state: &AppState,
     ep: &ApiEndpointDto,
-    params: HashMap<String, Value>,
+    mut params: HashMap<String, Value>,
 ) -> Value {
     let started = Instant::now();
+    if let Some(param_defs) = ep.parameters.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(Value::Array(defs)) = serde_json::from_str::<Value>(param_defs) {
+            for def in defs {
+                if let Some(pname) = def["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    params.entry(pname.to_string()).or_insert_with(|| {
+                        def.get("defaultValue").cloned().unwrap_or_else(|| Value::String(String::new()))
+                    });
+                }
+            }
+        }
+    }
     let spec = match db_drivers::load_conn_spec_by_id(&state.pg, &ep.connection_id).await {
         Ok(s) => s,
         Err(e) => {
+            update_push_status(&state.pg, &ep.id, "FAILED", &e).await;
             return json!({
                 "success": false,
                 "durationMs": started.elapsed().as_millis() as i64,

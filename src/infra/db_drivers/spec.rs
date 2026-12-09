@@ -51,7 +51,10 @@ pub fn decode_b64_if_encoded(raw: &str) -> String {
         return String::new();
     }
     match B64_STD.decode(trimmed) {
-        Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|_| trimmed.to_string()),
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(decoded) if !decoded.contains('\u{FFFD}') && decoded.chars().all(|c| (c as u32) >= 32 || matches!(c, '\t' | '\n' | '\r')) => decoded,
+            _ => trimmed.to_string(),
+        },
         Err(_) => trimmed.to_string(),
     }
 }

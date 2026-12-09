@@ -236,7 +236,7 @@ pub async fn evaluate_wal_schedule(state: &AppState, id: &str, force_send: bool)
         if let Some(ch) = s.channel_ids.as_deref().filter(|c| !c.trim().is_empty()) {
             let now_wib = (chrono::Utc::now() + chrono::Duration::hours(7)).format("%Y-%m-%d %H:%M:%S WIB").to_string();
             let esc = crate::features::core::notifications::escape_html;
-            let (html_hdr, md_hdr) = if force_send && critical.is_empty() {
+            let (html_hdr, md_hdr) = if force_send {
                 ("🧪 <b>[TEST NOTIFICATION] POSTGRESQL WAL SLOTS ALERT</b>", "🧪 **[TEST] POSTGRESQL WAL SLOTS ALERT**")
             } else if !critical.is_empty() {
                 ("🚨 <b>[ALERT] POSTGRESQL REPLICATION WAL BLOAT WARNING!</b>", "🚨 **[ALERT] POSTGRESQL REPLICATION WAL BLOAT WARNING!**")
@@ -273,12 +273,16 @@ pub async fn evaluate_wal_schedule(state: &AppState, id: &str, force_send: bool)
             );
             let _ = send_notification_to_channels(&state.pg, &state.http, ch, &html, &md).await;
         }
-        let _ = sqlx::query("UPDATE wal_alert_schedules SET last_run=CURRENT_TIMESTAMP, last_alert_time=CURRENT_TIMESTAMP, last_status='ALERT_SENT' WHERE id=$1")
-            .bind(id).execute(&state.pg).await;
+        if !force_send {
+            let _ = sqlx::query("UPDATE wal_alert_schedules SET last_run=CURRENT_TIMESTAMP, last_alert_time=CURRENT_TIMESTAMP, last_status='ALERT_SENT' WHERE id=$1")
+                .bind(id).execute(&state.pg).await;
+        }
         Ok(true)
     } else {
-        let _ = sqlx::query("UPDATE wal_alert_schedules SET last_run=CURRENT_TIMESTAMP, last_status='OK' WHERE id=$1")
-            .bind(id).execute(&state.pg).await;
+        if !force_send {
+            let _ = sqlx::query("UPDATE wal_alert_schedules SET last_run=CURRENT_TIMESTAMP, last_status='OK' WHERE id=$1")
+                .bind(id).execute(&state.pg).await;
+        }
         Ok(false)
     }
 }

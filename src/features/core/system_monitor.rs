@@ -356,7 +356,7 @@ pub fn evaluate_and_format_system_alert(
     let td_clean = target_disk.trim().to_ascii_lowercase();
     let match_all = td_clean.is_empty() || td_clean == "all" || td_clean == "semua";
     let is_root_alias = matches!(td_clean.as_str(), "/" | "root" | "sda2" | "vda2" | "sda" | "vda");
-    let matched_disks: Vec<&Value> = if match_all {
+    let mut matched_disks: Vec<&Value> = if match_all {
         disks.iter().collect()
     } else {
         disks
@@ -375,6 +375,9 @@ pub fn evaluate_and_format_system_alert(
             })
             .collect()
     };
+    if matched_disks.is_empty() {
+        matched_disks = disks.iter().collect();
+    }
 
     let over_ram = check_ram && ram_pct >= ram_thresh;
     let mut over_disk = false;

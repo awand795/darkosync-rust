@@ -225,8 +225,12 @@ pub(super) async fn konsolidasi_dispatch(
             {
                 Ok(out_str) => {
                     let parsed: Value = serde_json::from_str(&out_str).unwrap_or(json!({}));
-                    let id_lgn = parsed["ID_LANGGANAN"].as_str().unwrap_or("");
-                    if !id_lgn.is_empty() && call_erp_relasi_callback(&state.http, &rp, &auth_param, id_lgn).await {
+                    let id_lgn = match parsed.get("ID_LANGGANAN") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Number(n)) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    if !id_lgn.is_empty() && call_erp_relasi_callback(&state.http, &rp, &auth_param, &id_lgn).await {
                         return (StatusCode::OK, Json(json!({ "STATUS": "Y", "RESULT": "SUKSES MENYIMPAN DATA" })));
                     }
                     (StatusCode::BAD_REQUEST, Json(json!({ "STATUS": "N", "RESULT": "GAGAL MENGUBAH DATA" })))

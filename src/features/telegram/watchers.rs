@@ -191,7 +191,7 @@ pub async fn execute_watcher_polling_cycle(state: &AppState, id: &str, manual: b
     let wm_col = w.watermark_column.as_deref().unwrap_or("").trim();
     let spec = db_drivers::load_conn_spec_by_id(&state.pg, cid).await?;
 
-    if !manual && !wm_col.is_empty() && w.last_watermark.as_deref().unwrap_or("").trim().is_empty() {
+    if !manual && !wm_col.is_empty() && !sql.contains(":last_watermark") && w.last_watermark.as_deref().unwrap_or("").trim().is_empty() {
         let init_sql = format!("SELECT MAX(_w.{wm_col}) AS max_wm FROM ({sql}) _w");
         if let Ok((_, rows)) = db_drivers::execute_query_rows(&spec, &state.ssh, &init_sql).await {
             let wm = rows
@@ -296,7 +296,7 @@ pub async fn execute_watcher_polling_cycle(state: &AppState, id: &str, manual: b
                 "recipientPhone": t.phone,
                 "round": 0,
             });
-            if enqueue_telegram_task(&state.redis, &task).await {
+            if state.config.scheduling_enabled && enqueue_telegram_task(&state.redis, &task).await {
                 sent += 1;
                 row_sent_any = true;
             } else {
@@ -342,7 +342,7 @@ pub async fn execute_watcher_polling_cycle(state: &AppState, id: &str, manual: b
     .execute(&state.pg)
     .await;
 
-    Ok(json!({ "success": true, "rowsProcessed": rows.len(), "messagesSent": sent, "messagesFailed": failed }))
+    Ok(json!({ "success": failed == 0, "rowsProcessed": rows.len(), "messagesSent": sent, "messagesFailed": failed }))
 }
 
 pub(super) async fn run_watcher_now(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {

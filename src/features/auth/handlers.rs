@@ -36,7 +36,8 @@ pub(super) async fn register_customer_app(
 
 pub(super) async fn register_customer_impl(state: &AppState, app_id: &str, body: Value) -> (StatusCode, Json<Value>) {
     let app = match super::apps::load_auth_app(&state.pg, app_id).await {
-        Ok(a) => a,
+        Ok(a) if a.is_active => a,
+        Ok(_) => return (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Aplikasi tidak aktif." }))),
         Err(e) => return e,
     };
     if !app.is_active {
@@ -228,7 +229,8 @@ pub(super) async fn register_staff_impl(
     }
 
     let app = match super::apps::load_auth_app(&state.pg, app_id).await {
-        Ok(a) => a,
+        Ok(a) if a.is_active => a,
+        Ok(_) => return (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Aplikasi tidak aktif." }))),
         Err(e) => return e,
     };
     let role = body.get("role").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_uppercase();
@@ -309,7 +311,8 @@ pub(super) async fn login_app(
 
 pub(super) async fn login_impl(state: &AppState, app_id: &str, body: Value) -> (StatusCode, Json<Value>) {
     let app = match super::apps::load_auth_app(&state.pg, app_id).await {
-        Ok(a) => a,
+        Ok(a) if a.is_active => a,
+        Ok(_) => return (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Aplikasi tidak aktif." }))),
         Err(e) => return e,
     };
     let email = body.get("email").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -411,7 +414,8 @@ pub(super) async fn refresh_impl(state: &AppState, app_id: &str, body: Value) ->
         return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "refreshToken wajib diisi." })));
     }
     let app = match super::apps::load_auth_app(&state.pg, app_id).await {
-        Ok(a) => a,
+        Ok(a) if a.is_active => a,
+        Ok(_) => return (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Aplikasi tidak aktif." }))),
         Err(e) => return e,
     };
     let hash = jwt_auth::sha256_hex(raw_rt);
@@ -443,7 +447,7 @@ pub(super) async fn refresh_impl(state: &AppState, app_id: &str, body: Value) ->
     }
 
     let urow = match sqlx::query(
-        "SELECT user_type, role, company_id, name, email FROM sch_sync.users WHERE id = $1",
+        "SELECT user_type, role, company_id, name, email, is_active FROM sch_sync.users WHERE id = $1",
     )
     .bind(&uid)
     .fetch_optional(&state.pg)
@@ -452,6 +456,9 @@ pub(super) async fn refresh_impl(state: &AppState, app_id: &str, body: Value) ->
         Ok(Some(u)) => u,
         _ => return (StatusCode::UNAUTHORIZED, Json(json!({ "success": false, "error": "User not found" }))),
     };
+    if !urow.try_get::<bool, _>("is_active").unwrap_or(true) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "success": false, "error": "Akun dinonaktifkan." })));
+    }
 
     let utype: String = urow.try_get("user_type").unwrap_or_default();
     let role: String = urow.try_get("role").unwrap_or_default();

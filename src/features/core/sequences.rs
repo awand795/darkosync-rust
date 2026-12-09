@@ -40,10 +40,11 @@ fn format_sequence(
     today: NaiveDate,
 ) -> String {
     let mut parts = Vec::new();
-    if !prefix.trim().is_empty() {
+    let has_prefix = !prefix.trim().is_empty();
+    if has_prefix {
         parts.push(prefix.trim().to_string());
     }
-    if !date_format.trim().is_empty() {
+    if has_prefix && !date_format.trim().is_empty() {
         let chrono_fmt = date_format
             .replace("yyyy", "%Y")
             .replace("YYYY", "%Y")
@@ -58,8 +59,7 @@ fn format_sequence(
     if !suffix.trim().is_empty() {
         parts.push(suffix.trim().to_string());
     }
-    let sep = if date_sep.is_empty() { "-" } else { date_sep };
-    parts.join(sep)
+    parts.join(date_sep)
 }
 
 pub(super) async fn list_sequences(State(state): State<AppState>) -> impl IntoResponse {

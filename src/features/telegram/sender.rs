@@ -176,7 +176,7 @@ pub fn render_telegram_template(template: &str, row: &Map<String, Value>) -> Str
             }
         }
     }
-    let re = Regex::new(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}").expect("regex");
+    let re = Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}").expect("regex");
     let lower_map: HashMap<String, String> = row
         .iter()
         .map(|(k, v)| (k.to_ascii_lowercase(), db_drivers::json_scalar_to_string(v)))
@@ -197,7 +197,7 @@ pub fn detect_parse_mode(text: &str) -> Option<&'static str> {
     {
         Some("HTML")
     } else {
-        None
+        Some("Markdown")
     }
 }
 

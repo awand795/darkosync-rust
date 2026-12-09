@@ -72,14 +72,53 @@ pub fn norm_scalar(v: &Value) -> String {
     }
 }
 
-fn build_row_key(row: &Map<String, Value>, pks: &[String], fallback_idx: usize) -> String {
-    if pks.is_empty() {
-        return format!("row_{fallback_idx}");
+pub fn normalized_equals(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Null, _) | (_, Value::Null) => false,
+        (Value::Bool(ba), Value::Bool(bb)) => ba == bb,
+        (Value::Bool(ba), Value::Number(nb)) => (*ba as i64) == nb.as_i64().unwrap_or(-1),
+        (Value::Number(na), Value::Bool(bb)) => na.as_i64().unwrap_or(-1) == (*bb as i64),
+        (Value::Bool(ba), Value::String(sb)) => {
+            let s = sb.trim();
+            (*ba && (s.eq_ignore_ascii_case("true") || s == "1"))
+                || (!*ba && (s.eq_ignore_ascii_case("false") || s == "0"))
+        }
+        (Value::String(sa), Value::Bool(bb)) => {
+            let s = sa.trim();
+            (*bb && (s.eq_ignore_ascii_case("true") || s == "1"))
+                || (!*bb && (s.eq_ignore_ascii_case("false") || s == "0"))
+        }
+        _ => {
+            let sa = norm_scalar(a);
+            let sb = norm_scalar(b);
+            if sa.eq_ignore_ascii_case(&sb) {
+                return true;
+            }
+            // Strip trailing ".0" / ".000" on timestamp strings (e.g. "2026-06-18 10:00:00.0" == "2026-06-18 10:00:00")
+            let sa_ts = sa.strip_suffix(".000").or_else(|| sa.strip_suffix(".0")).unwrap_or(&sa);
+            let sb_ts = sb.strip_suffix(".000").or_else(|| sb.strip_suffix(".0")).unwrap_or(&sb);
+            if sa_ts.eq_ignore_ascii_case(sb_ts) {
+                return true;
+            }
+            // Numeric string comparison via Decimal (e.g. "10.00" == "10")
+            if let (Ok(da), Ok(db)) = (
+                sa.parse::<rust_decimal::Decimal>(),
+                sb.parse::<rust_decimal::Decimal>(),
+            ) {
+                return da.normalize() == db.normalize();
+            }
+            false
+        }
     }
-    pks.iter()
+}
+
+fn build_row_key(row: &Map<String, Value>, pks: &[String], all_cols: &[String], fallback_idx: usize) -> String {
+    let keys: &[String] = if !pks.is_empty() { pks } else if !all_cols.is_empty() { all_cols } else { return format!("row_{fallback_idx}"); };
+    keys.iter()
         .map(|pk| {
             let v = find_ci(row, pk).unwrap_or(&Value::Null);
-            norm_scalar(v)
+            if v.is_null() { "<NULL>".to_string() } else { norm_scalar(v) }
         })
         .collect::<Vec<_>>()
         .join("|")
@@ -117,7 +156,7 @@ pub fn compare_datasets(
     let mut tgt_map: HashMap<String, Map<String, Value>> = HashMap::with_capacity(tgt_rows.len());
     let mut tgt_keys_order: Vec<String> = Vec::with_capacity(tgt_rows.len());
     for (i, r) in tgt_rows.iter().enumerate() {
-        let k = build_row_key(r, primary_keys, i);
+        let k = build_row_key(r, primary_keys, &all_cols, i);
         tgt_keys_order.push(k.clone());
         tgt_map.insert(k, r.clone());
     }
@@ -130,7 +169,7 @@ pub fn compare_datasets(
     let mut target_only_count = 0usize;
 
     for (i, sr) in src_rows.iter().enumerate() {
-        let k = build_row_key(sr, primary_keys, i);
+        let k = build_row_key(sr, primary_keys, &all_cols, i);
         if let Some(tr) = tgt_map.get(&k) {
             matched_tgt_keys.insert(k.clone());
             let mut has_diff = false;
@@ -138,7 +177,7 @@ pub fn compare_datasets(
             for col in &all_cols {
                 let sv = find_ci(sr, col).cloned().unwrap_or(Value::Null);
                 let tv = find_ci(tr, col).cloned().unwrap_or(Value::Null);
-                let is_diff = norm_scalar(&sv) != norm_scalar(&tv);
+                let is_diff = !normalized_equals(&sv, &tv);
                 if is_diff {
                     has_diff = true;
                 }

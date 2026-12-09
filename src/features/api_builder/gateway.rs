@@ -222,7 +222,32 @@ pub async fn execute_gateway(
         .unwrap_or("")
         .trim();
 
-    let mut final_body = if !global_tpl.is_empty() {
+    let final_body = if !global_script.is_empty() {
+        let base_input = if execution_mode == "SWITCH" {
+            first_output
+        } else {
+            Value::Object(results_by_key.clone())
+        };
+        match super::js_engine::run_response_script(
+            global_script,
+            &base_input,
+            &params,
+            Value::Object(results_by_key),
+        )
+        .await
+        {
+            Ok(script_out) => script_out,
+            Err(e) => {
+                return GatewayResult {
+                    status_code: 500,
+                    body: json!({ "success": false, "error": format!("Gateway global responseScript error: {e}") }),
+                    debug_trace: trace_list,
+                    duration_ms: start_all.elapsed().as_millis() as i64,
+                    error: Some(e),
+                };
+            }
+        }
+    } else if !global_tpl.is_empty() {
         let mut ctx = params.clone();
         ctx.insert("routes".to_string(), Value::Object(results_by_key.clone()));
         ctx.insert("data".to_string(), first_output.clone());
@@ -230,21 +255,8 @@ pub async fn execute_gateway(
     } else if execution_mode == "SWITCH" {
         first_output
     } else {
-        Value::Object(results_by_key.clone())
+        Value::Object(results_by_key)
     };
-
-    if !global_script.is_empty() {
-        if let Ok(script_out) = super::js_engine::run_response_script(
-            global_script,
-            &final_body,
-            &params,
-            Value::Object(results_by_key),
-        )
-        .await
-        {
-            final_body = script_out;
-        }
-    }
 
     GatewayResult {
         status_code: 200,

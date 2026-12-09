@@ -183,12 +183,15 @@ async fn execute_external_send_core(state: &AppState, body: &Value) -> impl Into
             bot_ref.to_string()
         }
     } else {
-        sqlx::query_scalar::<_, String>("SELECT id FROM telegram_bot_configs WHERE is_active = TRUE LIMIT 1")
-            .fetch_optional(&state.pg)
+        let all_ids: Vec<String> = sqlx::query_scalar::<_, String>("SELECT id FROM telegram_bot_configs")
+            .fetch_all(&state.pg)
             .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if all_ids.len() == 1 {
+            all_ids[0].clone()
+        } else {
+            String::new()
+        }
     };
 
     let mut masters = Vec::new();
@@ -306,10 +309,10 @@ pub(super) async fn external_trigger_watcher(
             w.sql_query.as_deref().filter(|s| !s.trim().is_empty()),
         ) {
             let p: std::collections::HashMap<String, Value> = raw_obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            db_drivers::execute_named_sql(spec, &state.ssh, esql, &p, false)
-                .await
-                .map(|r| if r.rows.is_empty() { vec![raw_obj.clone()] } else { r.rows })
-                .unwrap_or_else(|_| vec![raw_obj.clone()])
+            match db_drivers::execute_named_sql(spec, &state.ssh, esql, &p, false).await {
+                Ok(r) => r.rows,
+                Err(_) => Vec::new(),
+            }
         } else {
             vec![raw_obj.clone()]
         };
@@ -339,7 +342,7 @@ pub(super) async fn external_trigger_watcher(
                     "recipientPhone": t.phone,
                     "round": 0,
                 });
-                if enqueue_telegram_task(&state.redis, &task).await {
+                if state.config.scheduling_enabled && enqueue_telegram_task(&state.redis, &task).await {
                     sent += 1;
                 } else {
                     match send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, &bot_token, &cid, &msg, 3).await {

@@ -38,7 +38,7 @@ async fn ensure_debezium_tunnels(state: &AppState) {
             .or_else(|| cfg["database.port"].as_u64().and_then(|n| u16::try_from(n).ok()));
         let is_local = matches!(
             db_host,
-            "127.0.0.1" | "localhost" | "backend" | "tasks.backend" | "172.21.0.1"
+            "127.0.0.1" | "localhost" | "backend" | "tasks.backend" | "172.21.0.1" | "host.docker.internal"
         );
         let Some(assigned_port) = db_port_opt.filter(|_| is_local) else {
             continue;
@@ -107,10 +107,20 @@ pub(super) async fn debezium_auto_heal_loop(state: AppState) {
                 for name in names {
                     if let Ok(st_resp) = state.http.get(format!("{base}/connectors/{name}/status")).send().await {
                         if let Ok(st_val) = st_resp.json::<Value>().await {
-                            let c_failed = st_val["connector"]["state"].as_str() == Some("FAILED");
+                            let c_failed = st_val["connector"]["state"]
+                                .as_str()
+                                .map(|s| s.eq_ignore_ascii_case("FAILED"))
+                                .unwrap_or(false);
                             let t_failed = st_val["tasks"]
                                 .as_array()
-                                .map(|arr| arr.iter().any(|t| t["state"].as_str() == Some("FAILED")))
+                                .map(|arr| {
+                                    arr.iter().any(|t| {
+                                        t["state"]
+                                            .as_str()
+                                            .map(|s| s.eq_ignore_ascii_case("FAILED"))
+                                            .unwrap_or(false)
+                                    })
+                                })
                                 .unwrap_or(false);
                             if c_failed || t_failed {
                                 if !ensured {
@@ -153,7 +163,7 @@ fn expand_cron_preset(raw: &str) -> String {
 
 fn cron_matches_minute(expr_csv: &str, now_wib: chrono::DateTime<chrono::FixedOffset>) -> bool {
     let win_start = now_wib - chrono::Duration::seconds(59);
-    for raw in expr_csv.split(|c: char| c == ',' || c == ';' || c == '\n') {
+    for raw in expr_csv.split(|c: char| c == ';' || c == '\n') {
         let expanded = expand_cron_preset(raw);
         let norm7 = if expanded.split_whitespace().count() == 6 {
             format!("{expanded} *")
@@ -267,8 +277,9 @@ pub(super) async fn cron_dispatcher_loop(state: AppState) {
                     let check_disk = r.try_get::<bool, _>("check_disk").unwrap_or(true);
                     let cooldown_mins = r.try_get::<i32, _>("cooldown_minutes").unwrap_or(60) as i64;
                     let last_alert = r.try_get::<Option<chrono::NaiveDateTime>, _>("last_alert_time").ok().flatten();
+                    let now_wib_naive = now_wib.naive_local();
                     let in_cooldown = last_alert
-                        .map(|la| (chrono::Utc::now().naive_utc() - la).num_minutes() < cooldown_mins)
+                        .map(|la| (now_wib_naive - la).num_minutes() < cooldown_mins)
                         .unwrap_or(false);
                     let ch = r.try_get::<Option<String>, _>("channel_ids").ok().flatten().unwrap_or_default();
                     if let Some((html, md)) = crate::features::core::system_monitor::evaluate_and_format_system_alert(

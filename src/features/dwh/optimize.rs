@@ -139,7 +139,8 @@ pub(super) async fn create_optimize_schedule(State(state): State<AppState>, Json
 
 pub(super) async fn update_optimize_schedule(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<OptimizeScheduleDto>) -> impl IntoResponse {
     let norm = normalize_6_cron(&body.cron_expression);
-    if cron::Schedule::from_str(&format!("{norm} *")).is_err() {
+    let norm7 = format!("{norm} *");
+    if CronSchedule::from_str(&norm7).is_err() && CronSchedule::from_str(&norm).is_err() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid cron expression" }))).into_response();
     }
     match sqlx::query(
@@ -168,7 +169,7 @@ pub(super) async fn update_optimize_schedule(State(state): State<AppState>, Path
 }
 
 pub(super) async fn toggle_optimize_schedule(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
-    let active = body["active"].as_bool().unwrap_or(true);
+    let active = body["active"].as_bool().unwrap_or(false);
     match sqlx::query("UPDATE clickhouse_optimize_schedules SET is_active=$2 WHERE id=$1 RETURNING *")
         .bind(&id)
         .bind(active)
@@ -314,7 +315,7 @@ pub async fn run_clickhouse_optimize(state: AppState, id: String) {
     } else {
         "SUCCESS"
     };
-    let _ = sqlx::query("UPDATE clickhouse_optimize_schedules SET last_status=$2, last_summary=$3 WHERE id=$1")
+    let _ = sqlx::query("UPDATE clickhouse_optimize_schedules SET last_run=CURRENT_TIMESTAMP, last_status=$2, last_summary=$3 WHERE id=$1")
         .bind(&id)
         .bind(status)
         .bind(&summary)

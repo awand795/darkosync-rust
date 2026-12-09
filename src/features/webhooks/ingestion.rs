@@ -304,14 +304,22 @@ async fn run_enrichment_if_enabled(state: AppState, wh: WebhookConfigDto, rows: 
                     .await
                 {
                     let st = resp.status().as_u16();
-                    if st == 429 || st >= 500 {
+                    let txt = resp.text().await.unwrap_or_default();
+                    let lower_txt = txt.to_ascii_lowercase();
+                    if st == 429 || st >= 500 || txt.contains("SERVICE_BUSY") || lower_txt.contains("request rate limitation") {
                         tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt as u32))).await;
                         continue;
                     }
-                    if let Ok(txt) = resp.text().await {
-                        let enriched_rows = bundle_payload_as_rows(&txt);
-                        let kd = wh.enrichment_kode_data.as_deref().unwrap_or("GINEE_READY_TO_SHIP");
-                        let _ = ingest_rows_to_target(&state, cid, tbl, kd, &enriched_rows).await;
+                    if st == 200 {
+                        let code_ok = serde_json::from_str::<Value>(&txt)
+                            .ok()
+                            .and_then(|v| v["code"].as_str().map(|c| c.eq_ignore_ascii_case("SUCCESS")))
+                            .unwrap_or(false);
+                        if code_ok {
+                            let enriched_rows = bundle_payload_as_rows(&txt);
+                            let kd = wh.enrichment_kode_data.as_deref().unwrap_or("GINEE_READY_TO_SHIP");
+                            let _ = ingest_rows_to_target(&state, cid, tbl, kd, &enriched_rows).await;
+                        }
                     }
                     break;
                 }

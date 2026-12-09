@@ -622,23 +622,33 @@ pub async fn deploy_single_source_pipeline(
                     );
                     let _ = db_drivers::clickhouse_execute_raw(tgt_spec, &state.ssh, &mv_ddl).await;
 
-                    // Direct initial backfill of landing table from PostgreSQL source
+                    // Direct initial backfill of landing table from PostgreSQL source with version = 0 so live CDC LSNs always win
                     if db_drivers::normalized_driver(&src_spec.db_type) == "postgresql" {
                         let (src_sc, src_tb) = pt.split_once('.').unwrap_or(("public", pt.as_str()));
-                        let src_host = if src_spec.use_ssh {
-                            "172.17.0.1".to_string()
+                        let (src_host, src_port) = if src_spec.use_ssh {
+                            let ssh_cfg = crate::infra::ssh_tunnel::SshTunnelConfig {
+                                ssh_host: src_spec.ssh_host.clone(),
+                                ssh_port: src_spec.ssh_port as u16,
+                                ssh_username: src_spec.ssh_username.clone(),
+                                ssh_password: src_spec.ssh_password.clone(),
+                                ssh_key_file: src_spec.ssh_key_file.clone(),
+                                remote_host: src_spec.host.clone(),
+                                remote_port: src_spec.port as u16,
+                            };
+                            let lp = state.ssh.get_or_open_tunnel(&src_spec.id, &ssh_cfg).await.unwrap_or(src_spec.port as u16);
+                            ("172.17.0.1".to_string(), lp as i32)
                         } else if src_spec.host == "localhost" || src_spec.host == "127.0.0.1" {
-                            "host.docker.internal".to_string()
+                            ("host.docker.internal".to_string(), src_spec.port)
                         } else {
-                            src_spec.host.clone()
+                            (src_spec.host.clone(), src_spec.port)
                         };
                         let bf_cols: Vec<String> = dcols.iter().map(|c| format!("`{}`", c.name)).collect();
                         let bf_sql = format!(
-                            "INSERT INTO `{ch_db}`.`{landing}` ({}, `version`, `is_deleted`) SELECT {}, toUnixTimestamp64Milli(now64(3)), 0 FROM postgresql('{}:{}', '{}', '{}', '{}', '{}', '{}')",
+                            "INSERT INTO `{ch_db}`.`{landing}` ({}, `version`, `is_deleted`) SELECT {}, 0, 0 FROM postgresql('{}:{}', '{}', '{}', '{}', '{}', '{}')",
                             bf_cols.join(", "),
                             bf_cols.join(", "),
                             src_host,
-                            src_spec.port,
+                            src_port,
                             src_spec.database.replace('\'', "''"),
                             src_tb.replace('\'', "''"),
                             src_spec.username.replace('\'', "''"),
@@ -667,10 +677,12 @@ pub async fn deploy_single_source_pipeline(
                 let pg_ty = match ch_ty {
                     "Int64" => "BIGINT",
                     "Int32" => "INTEGER",
+                    "Int16" => "SMALLINT",
+                    "Float32" => "REAL",
                     "Float64" => "DOUBLE PRECISION",
                     "Decimal(38, 10)" => "NUMERIC",
                     "Bool" | "UInt8" => "BOOLEAN",
-                    "Date" => "DATE",
+                    "Date" | "Date32" => "DATE",
                     t if t.starts_with("DateTime") => "TIMESTAMPTZ",
                     _ => "TEXT",
                 };
@@ -855,7 +867,7 @@ pub async fn deploy_single_source_pipeline(
             "consumer.override.auto.offset.reset": "earliest",
             "transforms": "unwrap",
             "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
-            "transforms.unwrap.drop.tombstones": "false",
+            "transforms.unwrap.drop.tombstones": "true",
             "transforms.unwrap.delete.handling.mode": "rewrite"
         });
         register_connector(state, &sink_conn_name, &pg_sink_cfg).await?;

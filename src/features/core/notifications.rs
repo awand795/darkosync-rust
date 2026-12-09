@@ -13,41 +13,41 @@ pub fn escape_html(s: &str) -> String {
 }
 
 pub fn html_to_discord_md(html: &str) -> String {
-    let mut s = html
-        .replace("<b>", "**")
-        .replace("</b>", "**")
-        .replace("<strong>", "**")
-        .replace("</strong>", "**")
-        .replace("<i>", "*")
-        .replace("</i>", "*")
-        .replace("<em>", "*")
-        .replace("</em>", "*")
-        .replace("<u>", "__")
-        .replace("</u>", "__")
-        .replace("<s>", "~~")
-        .replace("</s>", "~~")
-        .replace("<strike>", "~~")
-        .replace("</strike>", "~~")
-        .replace("<del>", "~~")
-        .replace("</del>", "~~")
-        .replace("<code>", "`")
-        .replace("</code>", "`")
-        .replace("<pre>", "```\n")
-        .replace("</pre>", "\n```")
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
-        .replace("</p>", "\n")
-        .replace("<p>", "")
+    let mut s = html.to_string();
+    let re_pre_code = regex::Regex::new(r"(?is)<pre[^>]*>\s*<code[^>]*>(.*?)</code>\s*</pre>").unwrap();
+    s = re_pre_code.replace_all(&s, "```\n$1\n```").into_owned();
+    let re_pre = regex::Regex::new(r"(?is)<pre[^>]*>(.*?)</pre>").unwrap();
+    s = re_pre.replace_all(&s, "```\n$1\n```").into_owned();
+    let re_link = regex::Regex::new(r#"(?is)<a\s+[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>"#).unwrap();
+    s = re_link.replace_all(&s, "[$2]($1)").into_owned();
+    for (pat, rep) in [
+        (r"(?is)</?(?:b|strong)>", "**"),
+        (r"(?is)</?(?:i|em)>", "*"),
+        (r"(?is)</?u>", "__"),
+        (r"(?is)</?(?:s|strike|del)>", "~~"),
+        (r"(?is)</?code>", "`"),
+        (r"(?is)<br\s*/?>", "\n"),
+        (r"(?is)</p>", "\n"),
+        (r"(?is)<p[^>]*>", ""),
+        (r"(?is)<[^>]+>", ""),
+    ] {
+        if let Ok(re) = regex::Regex::new(pat) {
+            s = re.replace_all(&s, rep).into_owned();
+        }
+    }
+    s = s
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+        .replace("&apos;", "'")
         .replace("&amp;", "&");
-    if s.chars().count() > 1900 {
-        let mut cut: String = s.chars().take(1850).collect();
-        let fence_count = cut.matches("```").count();
-        if fence_count % 2 == 1 {
+    if let Ok(re_nl) = regex::Regex::new(r"\n{3,}") {
+        s = re_nl.replace_all(&s, "\n\n").into_owned();
+    }
+    if s.chars().count() > 1950 {
+        let mut cut: String = s.chars().take(1920).collect();
+        if cut.matches("```").count() % 2 == 1 {
             cut.push_str("\n```");
         }
         s = format!("{cut}...\n*(truncated)*");
@@ -88,7 +88,7 @@ pub async fn send_notification_to_channels(
             let chat_id: String = row.try_get::<Option<String>, _>("chat_id").ok().flatten().unwrap_or_default();
             if !token.is_empty() && !chat_id.is_empty() {
                 let url = format!("https://api.telegram.org/bot{token}/sendMessage");
-                let res = http
+                match http
                     .post(&url)
                     .json(&json!({
                         "chat_id": chat_id,
@@ -97,9 +97,10 @@ pub async fn send_notification_to_channels(
                     }))
                     .send()
                     .await
-                    .map_err(|e| format!("Telegram send error: {e}"))?;
-                if res.status().is_success() {
-                    sent += 1;
+                {
+                    Ok(res) if res.status().is_success() => sent += 1,
+                    Ok(res) => tracing::warn!("Telegram channel {cid} HTTP {}", res.status()),
+                    Err(e) => tracing::warn!("Telegram channel {cid} send error: {e}"),
                 }
             }
         } else if ctype.eq_ignore_ascii_case("DISCORD") {
@@ -114,14 +115,15 @@ pub async fn send_notification_to_channels(
                 } else {
                     md_msg.to_string()
                 };
-                let res = http
+                match http
                     .post(&webhook)
                     .json(&json!({ "content": text }))
                     .send()
                     .await
-                    .map_err(|e| format!("Discord send error: {e}"))?;
-                if res.status().is_success() {
-                    sent += 1;
+                {
+                    Ok(res) if res.status().is_success() => sent += 1,
+                    Ok(res) => tracing::warn!("Discord channel {cid} HTTP {}", res.status()),
+                    Err(e) => tracing::warn!("Discord channel {cid} send error: {e}"),
                 }
             }
         }

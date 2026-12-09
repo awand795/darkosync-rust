@@ -344,7 +344,7 @@ pub(super) async fn get_schedule_result_rows(
         .iter()
         .map(|r| {
             json!({
-                "id": r.try_get::<i32, _>("id").unwrap_or(0),
+                "id": r.try_get::<i64, _>("id").or_else(|_| r.try_get::<i32, _>("id").map(|v| v as i64)).unwrap_or(0),
                 "resultId": r.try_get::<String, _>("result_id").unwrap_or_default(),
                 "rowKey": r.try_get::<Option<String>, _>("row_key").ok().flatten(),
                 "status": r.try_get::<Option<String>, _>("status").ok().flatten(),

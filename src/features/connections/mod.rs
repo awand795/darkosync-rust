@@ -145,7 +145,10 @@ fn decode_b64_if_encoded(raw: &str) -> String {
         return String::new();
     }
     match B64_STD.decode(trimmed) {
-        Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|_| trimmed.to_string()),
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(decoded) if !decoded.contains('\u{FFFD}') && decoded.chars().all(|c| (c as u32) >= 32 || matches!(c, '\t' | '\n' | '\r')) => decoded,
+            _ => trimmed.to_string(),
+        },
         Err(_) => trimmed.to_string(),
     }
 }
@@ -246,16 +249,16 @@ async fn create_connection(
     .bind(&req.database)
     .bind(req.schema_name.as_deref().unwrap_or(""))
     .bind(&req.username)
-    .bind(req.password.as_deref().unwrap_or(""))
+    .bind(decode_b64_if_encoded(req.password.as_deref().unwrap_or("")))
     .bind(&ssl_mode)
     .bind(is_dwh)
     .bind(use_ssh)
     .bind(req.ssh_host.as_deref().unwrap_or(""))
     .bind(ssh_port)
     .bind(req.ssh_username.as_deref().unwrap_or(""))
-    .bind(req.ssh_password.as_deref().unwrap_or(""))
-    .bind(req.ssh_key_file.as_deref().unwrap_or(""))
-    .bind(req.ssh_passphrase.as_deref().unwrap_or(""))
+    .bind(decode_b64_if_encoded(req.ssh_password.as_deref().unwrap_or("")))
+    .bind(decode_b64_if_encoded(req.ssh_key_file.as_deref().unwrap_or("")))
+    .bind(decode_b64_if_encoded(req.ssh_passphrase.as_deref().unwrap_or("")))
     .bind(req.ssl_ca_file.as_deref().unwrap_or(""))
     .bind(req.ssl_cert_file.as_deref().unwrap_or(""))
     .bind(req.ssl_key_file.as_deref().unwrap_or(""))
@@ -267,17 +270,20 @@ async fn create_connection(
         Ok(_) => (
             StatusCode::OK,
             Json(serde_json::json!({
-                "id": id,
-                "name": name,
-                "type": req.db_type,
-                "host": req.host,
-                "port": req.port,
-                "database": req.database,
-                "schema": req.schema_name,
-                "username": req.username,
-                "sslMode": ssl_mode,
-                "isDwhSource": is_dwh,
-                "useSsh": use_ssh
+                "success": true,
+                "connection": {
+                    "id": id,
+                    "name": name,
+                    "type": req.db_type,
+                    "host": req.host,
+                    "port": req.port,
+                    "database": req.database,
+                    "schema": req.schema_name,
+                    "username": req.username,
+                    "sslMode": ssl_mode,
+                    "isDwhSource": is_dwh,
+                    "useSsh": use_ssh
+                }
             })),
         ),
         Err(e) => (
@@ -334,16 +340,16 @@ async fn update_connection(
     .bind(&req.database)
     .bind(req.schema_name.as_deref().unwrap_or(""))
     .bind(&req.username)
-    .bind(req.password.as_deref().unwrap_or(""))
+    .bind(decode_b64_if_encoded(req.password.as_deref().unwrap_or("")))
     .bind(&ssl_mode)
     .bind(is_dwh)
     .bind(use_ssh)
     .bind(req.ssh_host.as_deref().unwrap_or(""))
     .bind(ssh_port)
     .bind(req.ssh_username.as_deref().unwrap_or(""))
-    .bind(req.ssh_password.as_deref().unwrap_or(""))
-    .bind(req.ssh_key_file.as_deref().unwrap_or(""))
-    .bind(req.ssh_passphrase.as_deref().unwrap_or(""))
+    .bind(decode_b64_if_encoded(req.ssh_password.as_deref().unwrap_or("")))
+    .bind(decode_b64_if_encoded(req.ssh_key_file.as_deref().unwrap_or("")))
+    .bind(decode_b64_if_encoded(req.ssh_passphrase.as_deref().unwrap_or("")))
     .bind(req.ssl_ca_file.as_deref().unwrap_or(""))
     .bind(req.ssl_cert_file.as_deref().unwrap_or(""))
     .bind(req.ssl_key_file.as_deref().unwrap_or(""))
@@ -355,17 +361,20 @@ async fn update_connection(
         Ok(_) => (
             StatusCode::OK,
             Json(serde_json::json!({
-                "id": id,
-                "name": name,
-                "type": req.db_type,
-                "host": req.host,
-                "port": req.port,
-                "database": req.database,
-                "schema": req.schema_name,
-                "username": req.username,
-                "sslMode": ssl_mode,
-                "isDwhSource": is_dwh,
-                "useSsh": use_ssh
+                "success": true,
+                "connection": {
+                    "id": id,
+                    "name": name,
+                    "type": req.db_type,
+                    "host": req.host,
+                    "port": req.port,
+                    "database": req.database,
+                    "schema": req.schema_name,
+                    "username": req.username,
+                    "sslMode": ssl_mode,
+                    "isDwhSource": is_dwh,
+                    "useSsh": use_ssh
+                }
             })),
         ),
         Err(e) => (
@@ -385,7 +394,7 @@ async fn delete_connection(
         .await;
 
     match res {
-        Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "deleted": id }))),
+        Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "success": true, "deleted": id }))),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -405,14 +414,14 @@ async fn test_connection(
         database: req.database.clone(),
         schema: req.schema_name.clone().unwrap_or_default(),
         username: req.username.clone(),
-        password: req.password.clone().unwrap_or_default(),
+        password: decode_b64_if_encoded(req.password.as_deref().unwrap_or("")),
         ssl_mode: req.ssl_mode.clone().unwrap_or_else(|| "disable".to_string()),
         use_ssh: req.use_ssh.unwrap_or(false),
         ssh_host: req.ssh_host.clone().unwrap_or_default(),
         ssh_port: req.ssh_port.unwrap_or(22),
         ssh_username: req.ssh_username.clone().unwrap_or_default(),
-        ssh_password: req.ssh_password.clone().unwrap_or_default(),
-        ssh_key_file: req.ssh_key_file.clone().unwrap_or_default(),
+        ssh_password: decode_b64_if_encoded(req.ssh_password.as_deref().unwrap_or("")),
+        ssh_key_file: decode_b64_if_encoded(req.ssh_key_file.as_deref().unwrap_or("")),
     };
     if let Some(ref cid) = req.id.as_deref().filter(|s| !s.trim().is_empty()) {
         if let Ok(stored) = db_drivers::load_conn_spec_by_id(&state.pg, cid).await {

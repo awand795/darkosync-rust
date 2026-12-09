@@ -486,18 +486,34 @@ pub(super) async fn execute_endpoint_pipeline(
 
     // 7. Raw SQL & Filters substitution
     let mut sql = ep.sql_query.clone();
-    let raw_cond = all_params
+    let raw_cond_opt = all_params
         .remove("where_condition")
         .or_else(|| all_params.remove("raw_sql"))
         .or_else(|| all_params.remove("condition"))
         .or_else(|| all_params.remove("whereCondition"))
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| "1=1".to_string());
-    sql = sql
-        .replace(":where_condition", &raw_cond)
-        .replace("{{where_condition}}", &raw_cond)
-        .replace(":raw_sql", &raw_cond)
-        .replace("{{raw_sql}}", &raw_cond);
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty());
+    let has_raw_placeholder = sql.contains(":where_condition")
+        || sql.contains("{{where_condition}}")
+        || sql.contains(":raw_sql")
+        || sql.contains("{{raw_sql}}");
+    if has_raw_placeholder {
+        let rep = raw_cond_opt.unwrap_or_else(|| "1=1".to_string());
+        sql = sql
+            .replace(":where_condition", &rep)
+            .replace("{{where_condition}}", &rep)
+            .replace(":raw_sql", &rep)
+            .replace("{{raw_sql}}", &rep);
+    } else if ep.allow_raw_sql {
+        if let Some(raw_cond) = raw_cond_opt {
+            let trimmed = sql.trim_end_matches(';').trim();
+            if trimmed.to_ascii_uppercase().contains(" WHERE ") {
+                sql = format!("{trimmed} AND ({raw_cond})");
+            } else {
+                sql = format!("{trimmed} WHERE {raw_cond}");
+            }
+        }
+    }
 
     // Structured {{filters}}
     if sql.contains("{{filters}}") {
@@ -620,6 +636,15 @@ pub(super) async fn execute_endpoint_pipeline(
                 all_params.insert(pparam.to_string(), Value::String(hashed.clone()));
                 all_params.insert("password_hash".into(), Value::String(hashed.clone()));
                 all_params.insert(ep.password_hash_column.clone(), Value::String(hashed));
+            }
+        }
+        if ep.auth_action.eq_ignore_ascii_case("RESET_PASSWORD") {
+            if let Some(pw_baru) = all_params.get("password_baru").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if !pw_baru.starts_with("$2") {
+                    if let Ok(hashed) = jwt_auth::hash_password(pw_baru) {
+                        all_params.insert("password_baru".into(), Value::String(hashed));
+                    }
+                }
             }
         }
         if ep.auth_action.eq_ignore_ascii_case("REGISTER") && ep.enable_email_verification {

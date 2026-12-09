@@ -366,14 +366,24 @@ async fn list_objects(
     }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UploadQuery {
+    profile_id: Option<String>,
+    bucket: Option<String>,
+    prefix: Option<String>,
+    overwrite: Option<bool>,
+}
+
 async fn upload_objects(
     State(state): State<AppState>,
+    Query(uq): Query<UploadQuery>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
-    let mut profile_id = String::new();
-    let mut bucket = String::new();
-    let mut prefix = String::new();
-    let mut overwrite = false;
+    let mut profile_id = uq.profile_id.unwrap_or_default();
+    let mut bucket = uq.bucket.unwrap_or_default();
+    let mut prefix = uq.prefix.unwrap_or_default();
+    let mut overwrite = uq.overwrite.unwrap_or(false);
     let mut files: Vec<(String, Option<String>, Vec<u8>)> = Vec::new();
 
     while let Ok(Some(field)) = multipart.next_field().await {
