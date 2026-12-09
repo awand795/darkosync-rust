@@ -536,7 +536,7 @@ pub async fn execute_compare_job(state: AppState, schedule_id: String) {
     .await;
 
     let has_diff = (total_diff + total_src_only + total_tgt_only) > 0;
-    if job_err.is_some() || has_diff || !sched.notify_only_on_diff {
+    if job_err.is_some() || has_diff {
         let mut channels = Vec::new();
         if let Some(c) = sched.telegram_channel_id.as_deref().filter(|s| !s.trim().is_empty()) {
             channels.push(c.to_string());
