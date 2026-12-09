@@ -82,12 +82,71 @@ async fn upsert_template(pg: &PgPool, mut t: TemplateDto) -> Result<TemplateDto,
     .map_err(|e| format!("{e}"))
 }
 
+async fn sync_template_to_schedules(pg: &PgPool, t: &TemplateDto) {
+    let tid_dash = format!("template-{}", t.id);
+    let tid_under = format!("tpl_{}", t.id);
+    let Ok(rows) = sqlx::query("SELECT id, mappings FROM schedules WHERE mappings IS NOT NULL AND mappings <> ''")
+        .fetch_all(pg)
+        .await
+    else {
+        return;
+    };
+    let pk_list: Vec<String> = t
+        .query_primary_keys
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    for r in rows {
+        let sid: String = sqlx::Row::try_get(&r, "id").unwrap_or_default();
+        let raw_map: String = sqlx::Row::try_get::<Option<String>, _>(&r, "mappings").ok().flatten().unwrap_or_default();
+        if let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw_map) {
+            let mut changed = false;
+            for item in arr.iter_mut() {
+                let mid = item["id"].as_str().unwrap_or("");
+                let mtid = item["templateId"].as_str().unwrap_or("");
+                if mid == tid_dash || mid == tid_under || mtid == t.id {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("name".into(), json!(t.name));
+                        obj.insert("label".into(), json!(t.name));
+                        if let Some(ref qs) = t.custom_query_source {
+                            obj.insert("customQuerySource".into(), json!(qs));
+                        }
+                        if let Some(ref qt) = t.custom_query_target {
+                            obj.insert("customQueryTarget".into(), json!(qt));
+                        }
+                        if !pk_list.is_empty() {
+                            obj.insert("primaryKeys".into(), json!(pk_list));
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                if let Ok(updated) = serde_json::to_string(&arr) {
+                    let _ = sqlx::query("UPDATE schedules SET mappings = $2 WHERE id = $1")
+                        .bind(&sid)
+                        .bind(&updated)
+                        .execute(pg)
+                        .await;
+                }
+            }
+        }
+    }
+}
+
 pub(super) async fn create_template(
     State(state): State<AppState>,
     Json(body): Json<TemplateDto>,
 ) -> impl IntoResponse {
     match upsert_template(&state.pg, body).await {
-        Ok(saved) => (StatusCode::OK, Json(json!(saved))),
+        Ok(saved) => {
+            sync_template_to_schedules(&state.pg, &saved).await;
+            (StatusCode::OK, Json(json!(saved)))
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
 }
@@ -99,7 +158,10 @@ pub(super) async fn update_template(
 ) -> impl IntoResponse {
     body.id = id;
     match upsert_template(&state.pg, body).await {
-        Ok(saved) => (StatusCode::OK, Json(json!(saved))),
+        Ok(saved) => {
+            sync_template_to_schedules(&state.pg, &saved).await;
+            (StatusCode::OK, Json(json!(saved)))
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
 }

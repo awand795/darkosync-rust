@@ -245,6 +245,22 @@ pub(super) async fn resync_pipeline(
                     }
                     let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &format!("DROP VIEW IF EXISTS `{ch_db}`.`v_{target_table}`")).await;
                     let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{target_table}`")).await;
+                    // Also drop unused cdc_* landing tables (dependencies_table empty)
+                    if let Ok(cdc_res) = db_drivers::clickhouse_query_json(
+                        &tgt,
+                        &state.ssh,
+                        &format!("SELECT name, dependencies_table FROM system.tables WHERE database = '{ch_db}' AND name LIKE 'cdc_%'"),
+                    ).await {
+                        if let Some(arr) = cdc_res["data"].as_array() {
+                            for tbl in arr {
+                                let tname = tbl["name"].as_str().unwrap_or("");
+                                let deps_empty = tbl["dependencies_table"].as_array().map(|d| d.is_empty()).unwrap_or(true);
+                                if deps_empty && !tname.is_empty() {
+                                    let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{tname}`")).await;
+                                }
+                            }
+                        }
+                    }
                     let base_dbz = state.config.debezium_base_url.trim_end_matches('/');
                     if let Ok(resp) = state.http.get(format!("{base_dbz}/connectors")).send().await {
                         if let Ok(names) = resp.json::<Vec<String>>().await {
@@ -255,11 +271,75 @@ pub(super) async fn resync_pipeline(
                             }
                         }
                     }
-                }
-                for sid in &all_src_ids {
-                    if let Ok(src) = db_drivers::load_conn_spec_by_id(&state.pg, sid).await {
-                        let _ = deploy_single_source_pipeline(&state, &src, &tgt, &query, &target_table, &ch_db, &deploy_id, &all_ids, &effective_pks, &tx).await;
+                    for sid in &all_src_ids {
+                        if let Ok(src) = db_drivers::load_conn_spec_by_id(&state.pg, sid).await {
+                            let _ = deploy_single_source_pipeline(&state, &src, &tgt, &query, &target_table, &ch_db, &deploy_id, &all_ids, &effective_pks, &tx).await;
+                        }
                     }
+                } else {
+                    // Non-destructive RESUME mode: backfill landing tables (version=0) + reconcile connectors with snapshot.mode=never
+                    send_sse(&tx, format!("🔄 Resume resync (non-destructive) for `{ch_db}`.`{target_table}`..."));
+                    let base_dbz = state.config.debezium_base_url.trim_end_matches('/');
+                    let tables = extract_query_tables(&query);
+                    for sid in &all_src_ids {
+                        if let Ok(src) = db_drivers::load_conn_spec_by_id(&state.pg, sid).await {
+                            let bname = load_source_base_name(&state.pg, &src).await;
+                            if db_drivers::normalized_driver(&tgt.db_type) == "clickhouse"
+                                && db_drivers::normalized_driver(&src.db_type) == "postgresql"
+                            {
+                                let (src_host, src_port) = if src.use_ssh {
+                                    let ssh_cfg = crate::infra::ssh_tunnel::SshTunnelConfig {
+                                        ssh_host: src.ssh_host.clone(),
+                                        ssh_port: src.ssh_port as u16,
+                                        ssh_username: src.ssh_username.clone(),
+                                        ssh_password: src.ssh_password.clone(),
+                                        ssh_key_file: src.ssh_key_file.clone(),
+                                        remote_host: src.host.clone(),
+                                        remote_port: src.port as u16,
+                                    };
+                                    let lp = state.ssh.get_or_open_tunnel(&src.id, &ssh_cfg).await.unwrap_or(src.port as u16);
+                                    ("172.17.0.1".to_string(), lp as i32)
+                                } else if src.host == "localhost" || src.host == "127.0.0.1" {
+                                    ("host.docker.internal".to_string(), src.port)
+                                } else {
+                                    (src.host.clone(), src.port)
+                                };
+                                for tbl in &tables {
+                                    let (sc, raw_t) = tbl.split_once('.').unwrap_or(("public", tbl.as_str()));
+                                    let landing = format!("cdc_{bname}_{}_{}", clean_ident(sc), clean_ident(raw_t));
+                                    if let Ok(dcols) = db_drivers::get_table_columns_detailed(&src, &state.ssh, sc, raw_t).await {
+                                        if !dcols.is_empty() {
+                                            let cols_csv: String = dcols.iter().map(|c| format!("`{}`", c.name)).collect::<Vec<_>>().join(", ");
+                                            let bf_sql = format!(
+                                                "INSERT INTO `{ch_db}`.`{landing}` ({cols_csv}, `version`, `is_deleted`) SELECT {cols_csv}, 0, 0 FROM postgresql('{}:{}', '{}', '{}', '{}', '{}', '{}')",
+                                                src_host, src_port,
+                                                src.database.replace('\'', "''"), raw_t.replace('\'', "''"),
+                                                src.username.replace('\'', "''"), src.password.replace('\'', "''"),
+                                                sc.replace('\'', "''")
+                                            );
+                                            let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &bf_sql).await;
+                                        }
+                                    }
+                                }
+                            }
+                            let shared_conn = format!("source-{bname}-shared");
+                            if let Ok(cfg_resp) = state.http.get(format!("{base_dbz}/connectors/{shared_conn}/config")).send().await {
+                                if cfg_resp.status().is_success() {
+                                    if let Ok(mut cfg) = cfg_resp.json::<Value>().await {
+                                        if let Some(obj) = cfg.as_object_mut() {
+                                            obj.remove("name");
+                                            obj.insert("snapshot.mode".into(), Value::String("never".into()));
+                                        }
+                                        let _ = state.http.put(format!("{base_dbz}/connectors/{shared_conn}/config")).json(&cfg).send().await;
+                                        let _ = state.http.post(format!("{base_dbz}/connectors/{shared_conn}/restart?includeTasks=true&onlyFailed=true")).send().await;
+                                    }
+                                } else {
+                                    let _ = deploy_single_source_pipeline(&state, &src, &tgt, &query, &target_table, &ch_db, &deploy_id, &all_ids, &effective_pks, &tx).await;
+                                }
+                            }
+                        }
+                    }
+                    send_sse(&tx, "✅ Resume resync completed (snapshot.mode=never).");
                 }
                 if db_drivers::normalized_driver(&tgt.db_type) == "clickhouse" && !target_table.is_empty() {
                     let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &format!("OPTIMIZE TABLE `{ch_db}`.`{target_table}` FINAL DEDUPLICATE")).await;

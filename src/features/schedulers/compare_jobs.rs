@@ -458,8 +458,57 @@ pub async fn execute_compare_job(state: AppState, schedule_id: String) {
                 })]
             });
 
-        for m in mappings {
-            let tbl_name = m["sourceTable"].as_str().or(m["name"].as_str()).unwrap_or("custom_query").to_string();
+        for mut m in mappings {
+            // Dynamic runtime template resolution if mapping references template-{id} / tpl_{id} / templateId
+            let tpl_id_opt = m["templateId"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    m["id"].as_str().and_then(|s| {
+                        s.strip_prefix("template-")
+                            .or_else(|| s.strip_prefix("tpl_"))
+                            .map(str::to_string)
+                    })
+                });
+            if let Some(tid) = tpl_id_opt.filter(|s| !s.trim().is_empty()) {
+                if let Ok(Some(trow)) = sqlx::query(
+                    "SELECT name, custom_query_source, custom_query_target, query_primary_keys FROM templates WHERE id = $1",
+                )
+                .bind(&tid)
+                .fetch_optional(&state.pg)
+                .await
+                {
+                    if let Some(obj) = m.as_object_mut() {
+                        if let Ok(Some(qs)) = trow.try_get::<Option<String>, _>("custom_query_source") {
+                            if !qs.trim().is_empty() {
+                                obj.insert("customQuerySource".into(), json!(qs));
+                            }
+                        }
+                        if let Ok(Some(qt)) = trow.try_get::<Option<String>, _>("custom_query_target") {
+                            if !qt.trim().is_empty() {
+                                obj.insert("customQueryTarget".into(), json!(qt));
+                            }
+                        }
+                        if let Ok(Some(pks_s)) = trow.try_get::<Option<String>, _>("query_primary_keys") {
+                            let pk_arr: Vec<String> = pks_s.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+                            if !pk_arr.is_empty() {
+                                obj.insert("primaryKeys".into(), json!(pk_arr));
+                            }
+                        }
+                        if let Ok(tn) = trow.try_get::<String, _>("name") {
+                            if !tn.trim().is_empty() {
+                                obj.insert("label".into(), json!(tn));
+                            }
+                        }
+                    }
+                }
+            }
+            let tbl_name = m["label"]
+                .as_str()
+                .or(m["sourceTable"].as_str())
+                .or(m["name"].as_str())
+                .unwrap_or("custom_query")
+                .to_string();
             let q_src = m["customQuerySource"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string).unwrap_or_else(|| {
                 let st = m["sourceTable"].as_str().unwrap_or("");
                 compare_engine::build_query_for_compare(&src_spec, Some(st), None, &[]).unwrap_or_default()

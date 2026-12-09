@@ -240,39 +240,134 @@ pub async fn peek_topic_last_records(bootstrap: &str, topic: &str, per_part: i64
         }
         let fetch_off = (latest - per_part).max(earliest);
 
+fn read_varint(cur: &mut &[u8]) -> Result<i64, String> {
+    let mut result: u64 = 0;
+    let mut shift = 0u32;
+    loop {
+        if cur.is_empty() {
+            return Err("EOF varint".into());
+        }
+        let b = cur[0];
+        *cur = &cur[1..];
+        result |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err("Varint overflow".into());
+        }
+    }
+    // Zigzag decode
+    Ok(((result >> 1) as i64) ^ (-((result & 1) as i64)))
+}
+
+fn decode_record_batch_v2(batch: &[u8], pid: i32, records: &mut Vec<Value>) {
+    // batch starts after baseOffset(8) + batchLength(4)
+    // Remaining header: partitionLeaderEpoch(4) + magic(1) + crc(4) + attributes(2) + lastOffsetDelta(4)
+    //   + baseTimestamp(8) + maxTimestamp(8) + producerId(8) + producerEpoch(2) + baseSequence(4) + recordsCount(4) = 49 bytes
+    if batch.len() < 49 {
+        return;
+    }
+    let attributes = i16::from_be_bytes([batch[9], batch[10]]);
+    let compression = attributes & 0x07;
+    if compression != 0 {
+        // Compressed batches skipped safely
+        return;
+    }
+    let base_ts = i64::from_be_bytes(batch[15..23].try_into().unwrap_or([0; 8]));
+    let rec_count = i32::from_be_bytes(batch[45..49].try_into().unwrap_or([0; 4]));
+    let mut rcur = &batch[49..];
+    for _ in 0..rec_count.max(0) {
+        let Ok(rec_len) = read_varint(&mut rcur) else { break };
+        if rec_len <= 0 || rcur.len() < rec_len as usize {
+            break;
+        }
+        let mut item = &rcur[..rec_len as usize];
+        rcur = &rcur[rec_len as usize..];
+        if item.is_empty() {
+            continue;
+        }
+        item = &item[1..]; // attributes
+        let ts_delta = read_varint(&mut item).unwrap_or(0);
+        let off_delta = read_varint(&mut item).unwrap_or(0);
+        let key_len = read_varint(&mut item).unwrap_or(-1);
+        let key_str = if key_len > 0 && item.len() >= key_len as usize {
+            let s = String::from_utf8_lossy(&item[..key_len as usize]).to_string();
+            item = &item[key_len as usize..];
+            s
+        } else {
+            String::new()
+        };
+        let val_len = read_varint(&mut item).unwrap_or(-1);
+        let val_str = if val_len > 0 && item.len() >= val_len as usize {
+            String::from_utf8_lossy(&item[..val_len as usize]).to_string()
+        } else {
+            String::new()
+        };
+        if !val_str.is_empty() || !key_str.is_empty() {
+            records.push(json!({
+                "partition": pid,
+                "offset": off_delta,
+                "key": key_str,
+                "value": val_str,
+                "timestamp": base_ts.saturating_add(ts_delta)
+            }));
+        }
+    }
+}
+
         let mut f_body = Vec::new();
         f_body.extend_from_slice(&(-1i32).to_be_bytes()); // replica_id
         f_body.extend_from_slice(&500i32.to_be_bytes()); // max_wait_ms
         f_body.extend_from_slice(&1i32.to_be_bytes()); // min_bytes
+        f_body.extend_from_slice(&(1024 * 512i32).to_be_bytes()); // max_bytes (Fetch v4)
+        f_body.push(0u8); // isolation_level = READ_UNCOMMITTED (Fetch v4)
         f_body.extend_from_slice(&1i32.to_be_bytes()); // topics count
         put_str(&mut f_body, topic);
         f_body.extend_from_slice(&1i32.to_be_bytes()); // partitions count
         f_body.extend_from_slice(&pid.to_be_bytes());
         f_body.extend_from_slice(&fetch_off.to_be_bytes());
-        f_body.extend_from_slice(&(1024 * 512i32).to_be_bytes()); // max_bytes 512KB
+        f_body.extend_from_slice(&(1024 * 512i32).to_be_bytes()); // partition max_bytes 512KB
 
-        if let Ok(resp) = kafka_rpc(&broker.addr, 1, 0, &f_body).await {
-            if resp.len() > 16 {
+        if let Ok(resp) = kafka_rpc(&broker.addr, 1, 4, &f_body).await {
+            if resp.len() > 20 {
                 let mut cur = &resp[4..];
+                let _throttle_ms = read_i32(&mut cur).unwrap_or(0);
                 let _tcnt = read_i32(&mut cur).unwrap_or(0);
                 let _tn = read_str(&mut cur).unwrap_or_default();
                 let _pcnt = read_i32(&mut cur).unwrap_or(0);
                 let _pid = read_i32(&mut cur).unwrap_or(0);
                 let _err = read_i16(&mut cur).unwrap_or(-1);
                 let _hwm = read_i64(&mut cur).unwrap_or(0);
+                let _lso = read_i64(&mut cur).unwrap_or(0);
+                let aborted_cnt = read_i32(&mut cur).unwrap_or(0);
+                for _ in 0..aborted_cnt.max(0) {
+                    let _ = read_i64(&mut cur);
+                    let _ = read_i64(&mut cur);
+                }
                 if let Ok(Some(mut msg_set)) = read_bytes_nullable(&mut cur) {
                     while msg_set.len() >= 12 {
-                        let off = read_i64(&mut msg_set).unwrap_or(0);
+                        let base_off = read_i64(&mut msg_set).unwrap_or(0);
                         let msize = read_i32(&mut msg_set).unwrap_or(-1);
                         if msize <= 0 || msg_set.len() < msize as usize {
                             break;
                         }
                         let mut mcur = &msg_set[..msize as usize];
                         msg_set = &msg_set[msize as usize..];
-                        if mcur.len() >= 6 {
+                        // Check RecordBatch v2 magic byte at index 4 (after 4-byte partitionLeaderEpoch)
+                        if mcur.len() >= 49 && mcur[4] == 2 {
+                            let start_len = records.len();
+                            decode_record_batch_v2(mcur, pid, &mut records);
+                            for rec in &mut records[start_len..] {
+                                if let Some(delta) = rec["offset"].as_i64() {
+                                    rec["offset"] = json!(base_off.saturating_add(delta));
+                                }
+                            }
+                        } else if mcur.len() >= 6 {
                             let _crc = read_i32(&mut mcur);
                             let magic = mcur[0];
-                            mcur = &mcur[2..]; // skip magic + attributes
+                            mcur = &mcur[2..];
                             let mut ts = 0i64;
                             if magic >= 1 && mcur.len() >= 8 {
                                 ts = read_i64(&mut mcur).unwrap_or(0);
@@ -290,7 +385,7 @@ pub async fn peek_topic_last_records(bootstrap: &str, topic: &str, per_part: i64
                             if !val_str.is_empty() || !key_str.is_empty() {
                                 records.push(json!({
                                     "partition": pid,
-                                    "offset": off,
+                                    "offset": base_off,
                                     "key": key_str,
                                     "value": val_str,
                                     "timestamp": ts
