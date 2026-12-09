@@ -284,7 +284,11 @@ pub(super) async fn update_uploaded_table(
         .and_then(|v| v.as_str())
         .unwrap_or(&old_clean);
     let new_clean = clean_pg_ident(new_raw);
-    if old_clean == "_file_uploads" || new_clean == "_file_uploads" {
+    if table_name.trim().eq_ignore_ascii_case("_file_uploads")
+        || new_raw.trim().eq_ignore_ascii_case("_file_uploads")
+        || old_clean == "_file_uploads"
+        || new_clean == "_file_uploads"
+    {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Cannot rename system table _file_uploads" })));
     }
     let desc = body.get("description").and_then(|v| v.as_str()).unwrap_or("");

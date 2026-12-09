@@ -429,16 +429,15 @@ pub(super) async fn catch_webhook(
         }
     }
 
-    if let (Some(hname), Some(hval)) = (
-        wh.secret_header_name.as_deref().filter(|s| !s.trim().is_empty()),
-        wh.secret_header_value.as_deref().filter(|s| !s.trim().is_empty()),
-    ) {
+    if let Some(hname) = wh.secret_header_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let expected = wh.secret_header_value.as_deref().unwrap_or("").trim();
         let provided = headers
             .iter()
             .find(|(k, _)| k.as_str().eq_ignore_ascii_case(hname))
             .and_then(|(_, v)| v.to_str().ok())
-            .unwrap_or("");
-        if provided != hval {
+            .unwrap_or("")
+            .trim();
+        if provided != expected {
             let dur = started.elapsed().as_millis() as i64;
             record_webhook_log(&state.pg, &wh, &client_ip, method.as_str(), &headers_json, &body, "UNAUTHORIZED", 401, Some("Invalid secret header"), dur, 0).await;
             return (

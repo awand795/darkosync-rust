@@ -330,30 +330,31 @@ pub async fn schedule_telegram_retry_or_dlq(
             .query_async(&mut con)
             .await;
 
-        if let Some(sched_id) = task["scheduleId"].as_str().filter(|s| !s.is_empty()) {
-            let _ = sqlx::query(
-                r#"
-                INSERT INTO telegram_logs (
-                    id, execution_id, schedule_id, schedule_name, bot_id, bot_name,
-                    trigger_type, total_rows, messages_sent, messages_failed, status,
-                    details, recipient_name, recipient_phone, message_text
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,1,0,1,'GAGAL',$8,$9,$10,$11)
-                "#,
-            )
-            .bind(Uuid::new_v4().to_string())
-            .bind(task["executionId"].as_str().unwrap_or(""))
-            .bind(sched_id)
-            .bind(task["scheduleName"].as_str().unwrap_or(""))
-            .bind(task["botId"].as_str().unwrap_or(""))
-            .bind(task["botName"].as_str().unwrap_or(""))
-            .bind(task["triggerType"].as_str().unwrap_or("SCHEDULER"))
-            .bind(err)
-            .bind(task["recipientName"].as_str().unwrap_or(""))
-            .bind(task["recipientPhone"].as_str().unwrap_or(""))
-            .bind(task["message"].as_str().unwrap_or(""))
-            .execute(pg)
-            .await;
-        }
+        let sched_id_opt = task["scheduleId"].as_str().filter(|s| !s.is_empty());
+        let rname = task["recipientName"].as_str().filter(|s| !s.is_empty()).unwrap_or("-");
+        let rphone = task["recipientPhone"].as_str().filter(|s| !s.is_empty()).unwrap_or("-");
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO telegram_logs (
+                id, execution_id, schedule_id, schedule_name, bot_id, bot_name,
+                trigger_type, total_rows, messages_sent, messages_failed, status,
+                details, recipient_name, recipient_phone, message_text
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,1,0,1,'GAGAL',$8,$9,$10,$11)
+            "#,
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(task["executionId"].as_str().unwrap_or(""))
+        .bind(sched_id_opt)
+        .bind(task["scheduleName"].as_str().unwrap_or(""))
+        .bind(task["botId"].as_str().unwrap_or(""))
+        .bind(task["botName"].as_str().unwrap_or(""))
+        .bind(task["triggerType"].as_str().unwrap_or("SCHEDULER"))
+        .bind(err)
+        .bind(rname)
+        .bind(rphone)
+        .bind(task["message"].as_str().unwrap_or(""))
+        .execute(pg)
+        .await;
     }
 }
 
@@ -480,6 +481,12 @@ pub async fn resolve_recipient_targets(
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(phone_col))
             .map(|(_, v)| db_drivers::json_scalar_to_string(v))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                row.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("user_hp"))
+                    .map(|(_, v)| db_drivers::json_scalar_to_string(v))
+            })
             .unwrap_or_default();
         let user_label = extract_row_user_label(row, row_idx);
         let parts: Vec<String> = raw_val
@@ -506,7 +513,8 @@ pub async fn resolve_recipient_targets(
                         phone: if cphone.is_empty() { p } else { cphone },
                         error: None,
                     }
-                } else if (p.starts_with('-') && p[1..].chars().all(|c| c.is_ascii_digit()))
+                } else if p.starts_with('@')
+                    || (p.starts_with('-') && p[1..].chars().all(|c| c.is_ascii_digit()))
                     || (p.chars().all(|c| c.is_ascii_digit()) && !looks_like_phone_number(&p))
                 {
                     RecipientTarget {

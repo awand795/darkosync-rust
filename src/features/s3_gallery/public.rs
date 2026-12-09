@@ -377,8 +377,9 @@ async fn get_photos_post(
     if let Some(arr) = body.get("keys").and_then(|v| v.as_array()) {
         for v in arr {
             if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
-                if let Ok(k) = resolve_key(&token, Some(s), "", None) {
-                    keys_to_fetch.push(k);
+                match resolve_key(&token, Some(s), "", None) {
+                    Ok(k) => keys_to_fetch.push(k),
+                    Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "success": false, "error": e }))),
                 }
             }
         }
@@ -388,8 +389,9 @@ async fn get_photos_post(
             let k = item.get("key").and_then(|v| v.as_str());
             let f = item.get("folder").and_then(|v| v.as_str()).unwrap_or(def_folder);
             let fn_ = item.get("fileName").and_then(|v| v.as_str());
-            if let Ok(resolved) = resolve_key(&token, k, f, fn_) {
-                keys_to_fetch.push(resolved);
+            match resolve_key(&token, k, f, fn_) {
+                Ok(resolved) => keys_to_fetch.push(resolved),
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "success": false, "error": e }))),
             }
         }
     } else {
@@ -402,8 +404,9 @@ async fn get_photos_post(
                 Json(serde_json::json!({ "success": false, "error": "Kirim 'key', 'fileName', 'keys', atau 'files'." })),
             );
         }
-        if let Ok(resolved) = resolve_key(&token, k, f, fn_) {
-            keys_to_fetch.push(resolved);
+        match resolve_key(&token, k, f, fn_) {
+            Ok(resolved) => keys_to_fetch.push(resolved),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "success": false, "error": e }))),
         }
     }
 
@@ -534,8 +537,9 @@ async fn delete_photos(
     if let Some(arr) = body.get("keys").and_then(|v| v.as_array()) {
         for v in arr {
             if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
-                if let Ok(k) = resolve_key(&token, Some(s), "", None) {
-                    keys_to_delete.push(k);
+                match resolve_key(&token, Some(s), "", None) {
+                    Ok(k) => keys_to_delete.push(k),
+                    Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "success": false, "error": e }))),
                 }
             }
         }
@@ -545,8 +549,9 @@ async fn delete_photos(
             let k = item.get("key").and_then(|v| v.as_str());
             let f = item.get("folder").and_then(|v| v.as_str()).unwrap_or(def_folder);
             let fn_ = item.get("fileName").and_then(|v| v.as_str());
-            if let Ok(resolved) = resolve_key(&token, k, f, fn_) {
-                keys_to_delete.push(resolved);
+            match resolve_key(&token, k, f, fn_) {
+                Ok(resolved) => keys_to_delete.push(resolved),
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "success": false, "error": e }))),
             }
         }
     } else {
@@ -559,8 +564,9 @@ async fn delete_photos(
                 Json(serde_json::json!({ "success": false, "error": "Kirim 'key', 'fileName', 'keys', atau 'files'." })),
             );
         }
-        if let Ok(resolved) = resolve_key(&token, k, f, fn_) {
-            keys_to_delete.push(resolved);
+        match resolve_key(&token, k, f, fn_) {
+            Ok(resolved) => keys_to_delete.push(resolved),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "success": false, "error": e }))),
         }
     }
 

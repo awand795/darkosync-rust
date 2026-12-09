@@ -333,6 +333,197 @@ fn inline_ctes(sql: &str, base_name: &str) -> String {
     main_sql
 }
 
+fn find_top_level_kw(sql: &str, start_offset: usize, kw_upper: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let slice = &sql[start_offset..];
+    for (rel_idx, ch) in slice.char_indices() {
+        if ch == '\'' {
+            in_str = !in_str;
+        } else if !in_str {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+            } else if depth == 0 {
+                let tail = &slice[rel_idx..];
+                if tail.len() >= kw_upper.len()
+                    && tail.is_char_boundary(kw_upper.len())
+                    && tail[..kw_upper.len()].eq_ignore_ascii_case(kw_upper)
+                {
+                    return Some(start_offset + rel_idx);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_sql_clause_kw(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_uppercase().as_str(),
+        "WHERE"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "CROSS"
+            | "JOIN"
+            | "ON"
+            | "USING"
+            | "GROUP"
+            | "ORDER"
+            | "HAVING"
+            | "LIMIT"
+            | "UNION"
+            | "FINAL"
+            | "PREWHERE"
+            | "SETTINGS"
+            | "GLOBAL"
+            | "ANY"
+            | "ALL"
+            | "ARRAY"
+            | "FORMAT"
+            | "AS"
+    )
+}
+
+fn find_landing_alias(from_onwards: &str, ch_db: &str, landing: &str) -> Option<String> {
+    let pat = format!(
+        r"(?i)(?:`{}`\.)?`?{}`?\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)",
+        regex::escape(ch_db),
+        regex::escape(landing)
+    );
+    let re = Regex::new(&pat).ok()?;
+    for cap in re.captures_iter(from_onwards) {
+        if let Some(m) = cap.get(1) {
+            let cand = m.as_str();
+            if !is_sql_clause_kw(cand) {
+                return Some(cand.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_main_from_alias(from_onwards: &str) -> Option<String> {
+    let re = Regex::new(
+        r"(?i)^\s*FROM\s+(?:`[^`]+`\.)?`?[a-zA-Z_][a-zA-Z0-9_]*`?\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)",
+    )
+    .ok()?;
+    let cap = re.captures(from_onwards)?;
+    let cand = cap.get(1)?.as_str();
+    if is_sql_clause_kw(cand) {
+        None
+    } else {
+        Some(cand.to_string())
+    }
+}
+
+fn inject_mv_metadata_cols(
+    sql: &str,
+    ch_db: &str,
+    landing: &str,
+    cols: &[String],
+    num_tables: usize,
+) -> String {
+    let Some(from_pos) = find_top_level_kw(sql, 0, " FROM ") else {
+        return sql.to_string();
+    };
+    let select_part = &sql[..from_pos];
+    let from_onwards = &sql[from_pos..];
+
+    let mut has_star = false;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    for ch in select_part.chars() {
+        if ch == '\'' {
+            in_str = !in_str;
+        } else if !in_str {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+            } else if depth == 0 && ch == '*' {
+                has_star = true;
+                break;
+            }
+        }
+    }
+
+    let prefix = if let Some(alias) = find_landing_alias(from_onwards, ch_db, landing) {
+        format!("{alias}.")
+    } else if num_tables <= 1 {
+        String::new()
+    } else if let Some(from_alias) = find_main_from_alias(from_onwards) {
+        format!("{from_alias}.")
+    } else {
+        format!("`{landing}`.")
+    };
+
+    let mut additions: Vec<String> = Vec::new();
+    if !cols.iter().any(|c| c.eq_ignore_ascii_case("sync_dt")) {
+        additions.push("toTimeZone(now64(3), 'Asia/Jakarta') AS sync_dt".to_string());
+    }
+    if !has_star {
+        if !cols.iter().any(|c| c.eq_ignore_ascii_case("version")) {
+            additions.push(format!("{prefix}version AS version"));
+        }
+        if !cols.iter().any(|c| c.eq_ignore_ascii_case("is_deleted")) {
+            additions.push(format!("{prefix}is_deleted AS is_deleted"));
+        }
+    }
+
+    if additions.is_empty() {
+        sql.to_string()
+    } else {
+        format!("{select_part}, {}{from_onwards}", additions.join(", "))
+    }
+}
+
+fn add_primary_pk_filters_to_where(
+    sql: &str,
+    ch_db: &str,
+    landing: &str,
+    lpks: &[String],
+    num_tables: usize,
+) -> String {
+    if num_tables <= 1 || lpks.is_empty() {
+        return sql.to_string();
+    }
+    let Some(from_pos) = find_top_level_kw(sql, 0, " FROM ") else {
+        return sql.to_string();
+    };
+    let prefix = if let Some(alias) = find_landing_alias(&sql[from_pos..], ch_db, landing) {
+        format!("{alias}.")
+    } else {
+        format!("`{landing}`.")
+    };
+    let cond = lpks
+        .iter()
+        .map(|pk| format!("{prefix}`{pk}` IS NOT NULL"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+
+    let tail_kws = [" GROUP BY ", " ORDER BY ", " HAVING ", " LIMIT ", " UNION ", " SETTINGS "];
+    let tail_pos = tail_kws
+        .iter()
+        .filter_map(|kw| find_top_level_kw(sql, from_pos, kw))
+        .min()
+        .unwrap_or(sql.len());
+
+    if let Some(where_pos) = find_top_level_kw(sql, from_pos, " WHERE ").filter(|&p| p < tail_pos) {
+        let existing_where = sql[where_pos + 7..tail_pos].trim();
+        format!(
+            "{} WHERE ({existing_where}) AND {cond}{}",
+            &sql[..where_pos],
+            &sql[tail_pos..]
+        )
+    } else {
+        format!("{} WHERE {cond}{}", &sql[..tail_pos], &sql[tail_pos..])
+    }
+}
+
 fn rotate_query_for_trigger(sql: &str, trigger_table: &str) -> String {
     let upper = sql.to_ascii_uppercase();
     let Some(from_pos) = upper.find(" FROM ") else {
@@ -573,8 +764,8 @@ pub async fn deploy_single_source_pipeline(
         let _ = db_drivers::clickhouse_execute_raw(tgt_spec, &state.ssh, &view_ddl).await;
         send_sse(tx, format!("ClickHouse table `{ch_db}`.`{clean_target}` & view `v_{clean_target}` ready (ORDER BY {pk_order})."));
 
-        // Create landing tables & Materialized Views when multi-table JOIN or landing architecture applies
-        if phys_tables.len() > 1 || query.to_ascii_uppercase().contains(" JOIN ") {
+        // Create landing tables & Materialized Views for all ClickHouse deploys (single-table and JOIN)
+        if !phys_tables.is_empty() {
             for (pt, landing) in &table_to_landing {
                 if let Some(dcols) = table_cols_map.get(pt) {
                     let lpks = table_pks_map.get(pt).cloned().unwrap_or_else(|| vec![dcols.first().map(|c| c.name.clone()).unwrap_or_else(|| "id".into())]);
@@ -598,25 +789,15 @@ pub async fn deploy_single_source_pipeline(
                     let inlined = inline_ctes(&cleaned_query, &base_name);
                     let ch_rewritten = rewrite_sql_for_clickhouse(&inlined, ch_db, &table_to_landing);
                     let rotated = rotate_query_for_trigger(&ch_rewritten, landing);
-                    let pk_not_null: Vec<String> = composite_pks
-                        .iter()
-                        .map(|p| format!("`{p}` IS NOT NULL"))
-                        .collect();
-                    let where_guard = if pk_not_null.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" WHERE {}", pk_not_null.join(" AND "))
-                    };
-                    let rewritten = if !cols.iter().any(|c| c.eq_ignore_ascii_case("sync_dt")) {
-                        format!(
-                            "SELECT _mv.*, now64(3, 'Asia/Jakarta') AS sync_dt, toUnixTimestamp64Milli(now64(3)) AS version, toUInt8(0) AS is_deleted FROM ({rotated}) _mv{where_guard}"
-                        )
-                    } else {
-                        format!(
-                            "SELECT _mv.*, toUnixTimestamp64Milli(now64(3)) AS version, toUInt8(0) AS is_deleted FROM ({rotated}) _mv{where_guard}"
-                        )
-                    };
+                    let with_meta = inject_mv_metadata_cols(&rotated, ch_db, landing, &cols, phys_tables.len());
+                    let rewritten = add_primary_pk_filters_to_where(&with_meta, ch_db, landing, &lpks, phys_tables.len());
                     let mv_name = format!("mv_{clean_target}_{landing}");
+                    let _ = db_drivers::clickhouse_execute_raw(
+                        tgt_spec,
+                        &state.ssh,
+                        &format!("DROP VIEW IF EXISTS `{ch_db}`.`{mv_name}`"),
+                    )
+                    .await;
                     let mv_ddl = format!(
                         "CREATE MATERIALIZED VIEW IF NOT EXISTS `{ch_db}`.`{mv_name}` TO `{ch_db}`.`{clean_target}` AS {rewritten}"
                     );
@@ -873,7 +1054,7 @@ pub async fn deploy_single_source_pipeline(
         register_connector(state, &sink_conn_name, &pg_sink_cfg).await?;
     } else {
         let ch_host = if tgt_spec.host == "localhost" || tgt_spec.host == "127.0.0.1" { "host.docker.internal" } else { &tgt_spec.host };
-        let use_landing = phys_tables.len() > 1 || query.to_ascii_uppercase().contains(" JOIN ");
+        let use_landing = !phys_tables.is_empty();
         let base_dbz = state.config.debezium_base_url.trim_end_matches('/');
         let mut merged_topics: Vec<String> = Vec::new();
         let mut merged_topic_map: Vec<String> = Vec::new();
@@ -914,6 +1095,10 @@ pub async fn deploy_single_source_pipeline(
             "password": tgt_spec.password,
             "clickhouseSettings": "insert_quorum=1",
             "bypassRowBinary": "false",
+            "transforms": "unwrap",
+            "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+            "transforms.unwrap.drop.tombstones": "true",
+            "transforms.unwrap.delete.handling.mode": "rewrite",
             "errors.tolerance": "all",
             "errors.log.enable": "true",
             "errors.log.include.messages": "true",

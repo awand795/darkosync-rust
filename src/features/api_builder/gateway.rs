@@ -376,21 +376,36 @@ async fn execute_single_route(
                 let raw_val = if res.has_result_set {
                     Value::Array(res.rows.into_iter().map(Value::Object).collect())
                 } else {
-                    json!({ "rowsAffected": res.rows_affected })
+                    json!({ "affectedRows": res.rows_affected })
                 };
-                let mut transformed = apply_response_mapping(response_mapping, &raw_val, params);
-                if !resp_script.is_empty() {
-                    if let Ok(sv) = super::js_engine::run_response_script(
+                let transformed = if !resp_script.is_empty() {
+                    match super::js_engine::run_response_script(
                         resp_script,
-                        &transformed,
+                        &raw_val,
                         params,
-                        json!({ "status": 200, "targetType": "SQL" }),
+                        json!({ "route": route, "status": 200, "targetType": "SQL" }),
                     )
                     .await
                     {
-                        transformed = sv;
+                        Ok(sv) => sv,
+                        Err(e) => {
+                            return RouteExecOutput {
+                                response_key: rkey,
+                                success: false,
+                                error_policy,
+                                http_status: 500,
+                                transformed: raw_val,
+                                trace: json!({
+                                    "route": rname, "targetType": "SQL", "success": false, "httpStatus": 500,
+                                    "error": format!("Response transform error: {e}"),
+                                    "durationMs": started.elapsed().as_millis() as i64
+                                }),
+                            };
+                        }
                     }
-                }
+                } else {
+                    apply_response_mapping(response_mapping, &raw_val, params)
+                };
                 RouteExecOutput {
                     response_key: rkey,
                     success: true,
@@ -612,19 +627,34 @@ async fn execute_single_route(
                     if (200..300).contains(&st) {
                         let parsed = serde_json::from_str::<Value>(&text)
                             .unwrap_or(Value::String(text));
-                        let mut transformed = apply_response_mapping(response_mapping, &parsed, params);
-                        if !resp_script.is_empty() {
-                            if let Ok(sv) = super::js_engine::run_response_script(
+                        let transformed = if !resp_script.is_empty() {
+                            match super::js_engine::run_response_script(
                                 resp_script,
-                                &transformed,
+                                &parsed,
                                 params,
-                                json!({ "status": st, "targetType": "HTTP" }),
+                                json!({ "route": route, "status": st, "targetType": "HTTP" }),
                             )
                             .await
                             {
-                                transformed = sv;
+                                Ok(sv) => sv,
+                                Err(e) => {
+                                    return RouteExecOutput {
+                                        response_key: rkey,
+                                        success: false,
+                                        error_policy,
+                                        http_status: st,
+                                        transformed: parsed,
+                                        trace: json!({
+                                            "route": rname, "targetType": "HTTP", "url": final_url, "success": false, "httpStatus": st,
+                                            "error": format!("Response transform error: {e}"),
+                                            "durationMs": started.elapsed().as_millis() as i64
+                                        }),
+                                    };
+                                }
                             }
-                        }
+                        } else {
+                            apply_response_mapping(response_mapping, &parsed, params)
+                        };
                         return RouteExecOutput {
                             response_key: rkey,
                             success: true,

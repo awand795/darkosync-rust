@@ -19,12 +19,13 @@ pub(super) async fn telegram_polling_loop(state: AppState) {
     let mut seen: HashSet<String> = HashSet::new();
 
     loop {
-        let bots = sqlx::query("SELECT id, bot_token FROM telegram_bot_configs WHERE is_polling_active = TRUE")
+        let bots = sqlx::query("SELECT id, name, bot_token FROM telegram_bot_configs WHERE is_polling_active = TRUE")
             .fetch_all(&state.pg)
             .await
             .unwrap_or_default();
         for b in &bots {
             let bot_id: String = b.try_get("id").unwrap_or_default();
+            let bot_name: String = b.try_get::<Option<String>, _>("name").ok().flatten().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Darkosync".into());
             let bot_token: String = b.try_get("bot_token").unwrap_or_default();
             let off = offsets.get(&bot_id).copied().unwrap_or(0);
             let url = format!("https://api.telegram.org/bot{bot_token}/getUpdates?offset={off}&limit=30&timeout=2");
@@ -101,14 +102,16 @@ pub(super) async fn telegram_polling_loop(state: AppState) {
                     .execute(&state.pg)
                     .await;
 
+                    let esc = crate::features::core::notifications::escape_html;
                     let reply = json!({
                         "chat_id": chat_id,
-                        "text": format!("✅ <b>Registrasi Berhasil!</b>\nNomor <code>{phone}</code> berhasil terdaftar untuk notifikasi Darkosync."),
+                        "text": format!("✅ <b>Registrasi Berhasil!</b>\nNomor <code>{phone}</code> berhasil terdaftar untuk notifikasi <b>{}</b>.", esc(&bot_name)),
                         "parse_mode": "HTML",
                         "reply_markup": { "remove_keyboard": true }
                     });
                     let _ = state.http.post(format!("https://api.telegram.org/bot{bot_token}/sendMessage")).json(&reply).send().await;
                 } else if text.starts_with("/start") {
+                    let esc = crate::features::core::notifications::escape_html;
                     let existing_phone: Option<String> = sqlx::query_scalar(
                         "SELECT phone_number FROM telegram_contacts WHERE bot_id = $1 AND chat_id = $2 LIMIT 1",
                     )
@@ -122,10 +125,17 @@ pub(super) async fn telegram_polling_loop(state: AppState) {
                     .filter(|s: &String| !s.trim().is_empty());
 
                     if let Some(ep) = existing_phone {
+                        let greet_name = if fname.trim().is_empty() { "Anda".to_string() } else { esc(fname.trim()) };
                         let reply = json!({
                             "chat_id": chat_id,
-                            "text": format!("✅ <b>Anda Sudah Terdaftar!</b>\nNomor HP terdaftar: <code>{ep}</code>."),
-                            "parse_mode": "HTML"
+                            "text": format!("✅ <b>Anda Sudah Terdaftar!</b>\nHalo <b>{greet_name}</b>, akun Telegram Anda sudah terhubung ke <b>{}</b> dengan nomor HP: <code>{ep}</code>.\n\nJika ingin memperbarui nomor HP, silakan tekan tombol di bawah:", esc(&bot_name)),
+                            "parse_mode": "HTML",
+                            "reply_markup": {
+                                "keyboard": [[{ "text": "📱 Perbarui Nomor HP Saya", "request_contact": true }]],
+                                "resize_keyboard": true,
+                                "one_time_keyboard": false,
+                                "is_persistent": true
+                            }
                         });
                         let _ = state.http.post(format!("https://api.telegram.org/bot{bot_token}/sendMessage")).json(&reply).send().await;
                     } else {
@@ -150,7 +160,7 @@ pub(super) async fn telegram_polling_loop(state: AppState) {
 
                         let reply = json!({
                             "chat_id": chat_id,
-                            "text": "👋 <b>Halo!</b>\nSilakan kirim nomor HP Anda atau tekan tombol di bawah untuk registrasi notifikasi.",
+                            "text": format!("👋 <b>Halo!</b>\nSelamat datang di <b>{}</b>.\nSilakan kirim nomor HP Anda atau tekan tombol di bawah untuk registrasi notifikasi.", esc(&bot_name)),
                             "parse_mode": "HTML",
                             "reply_markup": {
                                 "keyboard": [[{ "text": "📱 Bagikan Nomor HP Saya", "request_contact": true }]],

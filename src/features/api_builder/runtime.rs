@@ -409,9 +409,9 @@ pub(super) async fn execute_endpoint_pipeline(
         let gw = gateway::execute_gateway(state, ep.gateway_config.as_deref(), &all_params, debug_mode).await;
         if debug_mode {
             return (
-                StatusCode::from_u16(gw.status_code).unwrap_or(StatusCode::OK),
+                StatusCode::OK,
                 Json(json!({
-                    "success": gw.error.is_none(),
+                    "success": gw.error.is_none() && (200..300).contains(&gw.status_code),
                     "statusCode": gw.status_code,
                     "durationMs": gw.duration_ms,
                     "data": gw.body,
@@ -426,6 +426,18 @@ pub(super) async fn execute_endpoint_pipeline(
             Json(gw.body),
         )
             .into_response();
+    }
+
+    // 4b. VERIFY_EMAIL / RESEND_VERIFICATION authAction dispatch BEFORE loading connection_id / validation_rules
+    if ep.auth_action.eq_ignore_ascii_case("VERIFY_EMAIL") {
+        let tok = all_params.get("token").and_then(|v| v.as_str()).unwrap_or("");
+        return crate::features::auth::execute_verify_email_for_token(state, tok, Some(&ep.id)).await.into_response();
+    }
+    if ep.auth_action.eq_ignore_ascii_case("RESEND_VERIFICATION") {
+        return crate::features::auth::resend_verification_post(
+            State(state.clone()),
+            Json(json!({ "email": all_params.get("email").cloned().unwrap_or(Value::Null), "endpoint_id": ep.id, "endpointId": ep.id })),
+        ).await.into_response();
     }
 
     // 5. Load Target Connection
@@ -613,17 +625,7 @@ pub(super) async fn execute_endpoint_pipeline(
         }
     }
 
-    // 8b. VERIFY_EMAIL / RESEND_VERIFICATION authAction dispatch
-    if ep.auth_action.eq_ignore_ascii_case("VERIFY_EMAIL") {
-        let tok = all_params.get("token").and_then(|v| v.as_str()).unwrap_or("");
-        return crate::features::auth::execute_verify_email_for_token(state, tok, Some(&ep.id)).await.into_response();
-    }
-    if ep.auth_action.eq_ignore_ascii_case("RESEND_VERIFICATION") {
-        return crate::features::auth::resend_verification_post(
-            State(state.clone()),
-            Json(json!({ "email": all_params.get("email").cloned().unwrap_or(Value::Null), "endpoint_id": ep.id, "endpointId": ep.id })),
-        ).await.into_response();
-    }
+    // 8b. (VERIFY_EMAIL / RESEND_VERIFICATION already dispatched in step 4b)
 
     // 8. REGISTER / RESET_PASSWORD BCrypt hashing + Verification Token + Real SMTP
     let mut generated_verify_token: Option<String> = None;
@@ -824,9 +826,10 @@ pub(super) async fn execute_endpoint_pipeline(
         };
 
         let ev_payload = json!({
-            "endpoint": ep.endpoint_path,
             "operation": op,
-            "rowsAffected": total_affected,
+            "path": ep.endpoint_path,
+            "name": ep.name,
+            "rows_affected": total_affected,
             "timestamp": now_ts
         });
         let _ = broadcast_realtime_event(state, &ep.endpoint_path, "DATA_MUTATION", ev_payload.clone()).await;

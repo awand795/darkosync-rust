@@ -216,28 +216,42 @@ pub(super) async fn resolve_otp_target_spec(
     endpoint_id: Option<&str>,
 ) -> Result<(db_drivers::TargetConnSpec, String, String), String> {
     let row = if let Some(eid) = endpoint_id.map(str::trim).filter(|s| !s.is_empty()) {
-        sqlx::query("SELECT connection_id, verification_user_table, password_hash_column FROM api_endpoints WHERE id = $1")
+        sqlx::query("SELECT connection_id, sql_query, verification_user_table, password_hash_column FROM api_endpoints WHERE id = $1")
             .bind(eid)
             .fetch_optional(&state.pg)
             .await
             .ok()
             .flatten()
     } else {
-        sqlx::query("SELECT connection_id, verification_user_table, password_hash_column FROM api_endpoints WHERE endpoint_path LIKE '%kim3%login%' OR endpoint_path LIKE '%auth%login%' LIMIT 1")
-            .fetch_optional(&state.pg)
-            .await
-            .ok()
-            .flatten()
+        sqlx::query(
+            r#"
+            SELECT connection_id, sql_query, verification_user_table, password_hash_column
+            FROM api_endpoints
+            WHERE LOWER(endpoint_path) LIKE '%kim3/auth/forgot-password%'
+               OR LOWER(endpoint_path) LIKE '%kim3/auth/register%'
+               OR LOWER(endpoint_path) LIKE '%kim3%login%'
+               OR LOWER(endpoint_path) LIKE '%auth%login%'
+            ORDER BY CASE
+                WHEN LOWER(endpoint_path) LIKE '%forgot-password%' THEN 0
+                WHEN LOWER(endpoint_path) LIKE '%register%' THEN 1
+                ELSE 2
+            END
+            LIMIT 1
+            "#,
+        )
+        .fetch_optional(&state.pg)
+        .await
+        .ok()
+        .flatten()
     };
 
     if let Some(r) = row {
         let cid: String = r.try_get("connection_id").unwrap_or_default();
-        let tbl: String = r
-            .try_get::<Option<String>, _>("verification_user_table")
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "sch_fleet.ms_user".to_string());
+        let sql_q: Option<String> = r.try_get("sql_query").ok().flatten();
+        let tbl = extract_target_table(
+            r.try_get::<Option<String>, _>("verification_user_table").ok().flatten().as_deref(),
+            sql_q.as_deref(),
+        );
         let pcol: String = r
             .try_get::<Option<String>, _>("password_hash_column")
             .ok()
@@ -246,6 +260,14 @@ pub(super) async fn resolve_otp_target_spec(
             .unwrap_or_else(|| "password_hash".to_string());
         let spec = db_drivers::load_conn_spec_by_id(&state.pg, &cid).await?;
         Ok((spec, tbl, pcol))
+    } else if let Ok(Some(fb_id)) = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM connections WHERE id = '1790047562834' OR LOWER(name) LIKE '%web fleet%' LIMIT 1",
+    )
+    .fetch_optional(&state.pg)
+    .await
+    {
+        let spec = db_drivers::load_conn_spec_by_id(&state.pg, &fb_id).await?;
+        Ok((spec, "public.pengguna".to_string(), "password_hash".to_string()))
     } else {
         Err("Endpoint auth target belum dikonfigurasi.".to_string())
     }
@@ -382,7 +404,7 @@ pub async fn verify_otp(
     };
 
     let sql = format!(
-        "SELECT id FROM sch_fleet.password_reset_otp WHERE LOWER(email) = LOWER('{}') AND otp_code = '{}' AND is_used = FALSE AND expires_at > NOW() LIMIT 1",
+        "SELECT id FROM sch_fleet.password_reset_otp WHERE LOWER(TRIM(email)) = LOWER(TRIM('{}')) AND otp_code = '{}' AND is_used = FALSE AND expires_at > NOW() ORDER BY id DESC LIMIT 1",
         email.replace('\'', "''"),
         otp.replace('\'', "''")
     );
@@ -429,7 +451,7 @@ pub async fn reset_password(
     let safe_email = email.replace('\'', "''");
     let safe_otp = otp.replace('\'', "''");
     let check_sql = format!(
-        "SELECT id FROM sch_fleet.password_reset_otp WHERE LOWER(email) = LOWER('{safe_email}') AND otp_code = '{safe_otp}' AND is_used = FALSE AND expires_at > NOW() LIMIT 1"
+        "SELECT id FROM sch_fleet.password_reset_otp WHERE LOWER(TRIM(email)) = LOWER(TRIM('{safe_email}')) AND otp_code = '{safe_otp}' AND is_used = FALSE AND expires_at > NOW() ORDER BY id DESC LIMIT 1"
     );
     let otp_id = match db_drivers::execute_query_rows(&spec, &state.ssh, &check_sql).await {
         Ok((_, rows)) if !rows.is_empty() => rows[0]
@@ -450,15 +472,24 @@ pub async fn reset_password(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "success": false, "message": e }))),
     };
 
-    let upd_sql = format!(
-        "UPDATE {tbl} SET {pcol} = '{}' WHERE LOWER(email) = LOWER('{safe_email}')",
-        hashed.replace('\'', "''")
+    let safe_hash = hashed.replace('\'', "''");
+    let upd_audit_sql = format!(
+        "UPDATE {tbl} SET {pcol} = '{safe_hash}', update_by = 'RESET_PASSWORD_OTP', update_dt = NOW() WHERE LOWER(TRIM(email)) = LOWER(TRIM('{safe_email}'))"
     );
-    match db_drivers::execute_statement(&spec, &state.ssh, &upd_sql).await {
+    let upd_res = match db_drivers::execute_statement(&spec, &state.ssh, &upd_audit_sql).await {
+        Ok(n) => Ok(n),
+        Err(_) => {
+            let upd_fallback_sql = format!(
+                "UPDATE {tbl} SET {pcol} = '{safe_hash}' WHERE LOWER(TRIM(email)) = LOWER(TRIM('{safe_email}'))"
+            );
+            db_drivers::execute_statement(&spec, &state.ssh, &upd_fallback_sql).await
+        }
+    };
+    match upd_res {
         Ok(0) => {
             return (
                 StatusCode::NOT_FOUND,
-                Json(json!({ "success": false, "message": "User dengan email tersebut tidak ditemukan." })),
+                Json(json!({ "success": false, "message": "Pengguna dengan email tersebut tidak ditemukan." })),
             );
         }
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "success": false, "message": e }))),

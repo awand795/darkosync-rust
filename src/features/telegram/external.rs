@@ -143,6 +143,19 @@ async fn execute_external_send_core(state: &AppState, body: &Value) -> impl Into
     if blocked_re.is_match(&sql) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Modification SQL keywords are not allowed" }))).into_response();
     }
+    if let Some(pobj) = body["params"].as_object() {
+        for (pk, pv) in pobj {
+            let clean_pk: String = pk.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            if clean_pk.is_empty() {
+                continue;
+            }
+            let lit = db_drivers::value_to_sql_literal(pv);
+            let pat = format!(r":({})\b", regex::escape(&clean_pk));
+            if let Ok(re) = regex::Regex::new(&pat) {
+                sql = re.replace_all(&sql, lit.as_str()).into_owned();
+            }
+        }
+    }
     if let Some(fobj) = body["filters"].as_object() {
         let mut conds = Vec::new();
         for (k, v) in fobj {
