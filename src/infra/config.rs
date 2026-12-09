@@ -11,6 +11,8 @@ pub struct AppConfig {
     pub debezium_base_url: String,
     pub kafka_bootstrap_servers: String,
     pub consolidation_db_url: Option<String>,
+    pub consolidation_db_user: Option<String>,
+    pub consolidation_db_password: Option<String>,
     pub ginee_base_url: String,
     pub public_backend_url: String,
     pub smtp_host: Option<String>,
@@ -89,6 +91,12 @@ impl AppConfig {
         let consolidation_db_url = env::var("CONSOLIDATION_DB_URL")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let consolidation_db_user = env::var("CONSOLIDATION_DB_USER")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let consolidation_db_password = env::var("CONSOLIDATION_DB_PASSWORD")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
 
         let ginee_base_url = env::var("GINEE_BASE_URL")
             .unwrap_or_else(|_| "https://api.ginee.com".to_string());
@@ -132,6 +140,8 @@ impl AppConfig {
             debezium_base_url,
             kafka_bootstrap_servers,
             consolidation_db_url,
+            consolidation_db_user,
+            consolidation_db_password,
             ginee_base_url,
             public_backend_url,
             smtp_host,
