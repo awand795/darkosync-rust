@@ -98,54 +98,77 @@ pub fn export_excel_bytes(out: &CompareOutput, filter_status: &str) -> Result<Ve
 
 pub fn export_pdf_bytes(out: &CompareOutput, filter_status: &str) -> Vec<u8> {
     let filter = filter_status.trim().to_ascii_uppercase();
-    let mut lines = vec![
-        format!(
-            "DarkoSync Data Compare Export (Filter: {})",
-            if filter.is_empty() { "ALL" } else { &filter }
-        ),
-        format!(
-            "Source: {} | Target: {} | Match: {} | Diff: {} | SourceOnly: {} | TargetOnly: {}",
-            out.total_source_rows,
-            out.total_target_rows,
-            out.match_count,
-            out.different_count,
-            out.source_only_count,
-            out.target_only_count
-        ),
-        "-".repeat(120),
-    ];
+    let display_cols: Vec<String> = {
+        let mut c = vec!["Status".to_string(), "RowKey".to_string()];
+        c.extend(out.columns.iter().take(10).cloned());
+        c
+    };
 
+    let mut table_rows: Vec<(String, Vec<String>)> = Vec::new();
     for row in &out.rows {
         if filter != "ALL" && !filter.is_empty() && row.status != filter {
             continue;
         }
-        let preview_cols: Vec<String> = out
-            .columns
-            .iter()
-            .map(|c| {
-                let sv = row.cells.get(c).and_then(|v| v.get("sourceValue")).map(norm_scalar).unwrap_or_default();
-                let tv = row.cells.get(c).and_then(|v| v.get("targetValue")).map(norm_scalar).unwrap_or_default();
-                if row.status == "DIFFERENT" && sv != tv {
-                    format!("{c}={sv}->{tv}")
-                } else if row.status == "TARGET_ONLY" {
-                    format!("{c}={tv}")
-                } else {
-                    format!("{c}={sv}")
-                }
-            })
-            .collect();
-        lines.push(format!("[{}] {} | {}", row.status, row.row_key, preview_cols.join(", ")));
+        let mut vals = vec![row.status.clone(), row.row_key.clone()];
+        for col in out.columns.iter().take(10) {
+            let sv = row.cells.get(col).and_then(|v| v.get("sourceValue")).map(norm_scalar).unwrap_or_default();
+            let tv = row.cells.get(col).and_then(|v| v.get("targetValue")).map(norm_scalar).unwrap_or_default();
+            let cell_txt = if row.status == "DIFFERENT" && sv != tv {
+                format!("{sv} -> {tv}")
+            } else if row.status == "TARGET_ONLY" {
+                tv
+            } else {
+                sv
+            };
+            vals.push(cell_txt);
+        }
+        table_rows.push((row.status.clone(), vals));
     }
 
-    build_multipage_landscape_pdf(&lines)
+    let summary_line = format!(
+        "Filter: {}   |   Source: {}   |   Target: {}   |   Match: {}   |   Different: {}   |   Source Only: {}   |   Target Only: {}",
+        if filter.is_empty() { "ALL" } else { &filter },
+        out.total_source_rows,
+        out.total_target_rows,
+        out.match_count,
+        out.different_count,
+        out.source_only_count,
+        out.target_only_count
+    );
+
+    build_styled_table_landscape_pdf("DarkoSync Data Comparison Report", &summary_line, &display_cols, &table_rows)
 }
 
-fn build_multipage_landscape_pdf(lines: &[String]) -> Vec<u8> {
-    let lines_per_page = 36usize;
-    let chunks: Vec<&[String]> = if lines.is_empty() {
+fn pdf_escape(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .take(max_chars)
+        .map(|c| if c.is_ascii() && !c.is_control() { c } else { ' ' })
+        .collect::<String>()
+        .replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+}
+
+fn build_styled_table_landscape_pdf(
+    title: &str,
+    summary_line: &str,
+    headers: &[String],
+    rows: &[(String, Vec<String>)],
+) -> Vec<u8> {
+    let page_w = 842.0f64;
+    let margin_x = 24.0f64;
+    let table_w = page_w - 2.0 * margin_x;
+    let col_count = headers.len().max(1);
+    let col_w = table_w / (col_count as f64);
+    let max_cell_chars = ((col_w - 6.0) / 4.3).max(8.0) as usize;
+    let row_h = 16.0f64;
+    let header_h = 19.0f64;
+    let rows_per_page = 27usize;
+
+    let chunks: Vec<&[(String, Vec<String>)]> = if rows.is_empty() {
         vec![&[]]
     } else {
-        lines.chunks(lines_per_page).collect()
+        rows.chunks(rows_per_page).collect()
     };
 
     let mut pdf = Vec::new();
@@ -153,7 +176,8 @@ fn build_multipage_landscape_pdf(lines: &[String]) -> Vec<u8> {
     pdf.extend_from_slice(b"%PDF-1.4\n");
 
     let page_count = chunks.len();
-    let font_obj_id = 3 + page_count * 2;
+    let font_regular_id = 3 + page_count * 2;
+    let font_bold_id = font_regular_id + 1;
     let mut page_ids = Vec::with_capacity(page_count);
     for i in 0..page_count {
         page_ids.push(format!("{} 0 R", 3 + i * 2));
@@ -166,24 +190,83 @@ fn build_multipage_landscape_pdf(lines: &[String]) -> Vec<u8> {
     offsets.push(pdf.len());
     pdf.extend_from_slice(obj2.as_bytes());
 
-    for (i, chunk) in chunks.iter().enumerate() {
-        let page_id = 3 + i * 2;
+    for (page_idx, chunk) in chunks.iter().enumerate() {
+        let page_id = 3 + page_idx * 2;
         let content_id = page_id + 1;
-        let mut content = String::from("BT\n/F1 8 Tf\n30 565 Td\n14 TL\n");
-        for line in *chunk {
-            let escaped = line.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
-            let ascii: String = escaped.chars().take(150).map(|c| if c.is_ascii() { c } else { '?' }).collect();
-            content.push_str(&format!("({ascii}) Tj T*\n"));
+        let mut c = String::new();
+
+        // Title banner
+        c.push_str(&format!("0.118 0.161 0.231 rg\n{margin_x:.1} 546.0 {table_w:.1} 28.0 re f\n"));
+        c.push_str(&format!(
+            "1 1 1 rg\nBT\n/F2 12 Tf\n{:.1} 556.0 Td\n({}) Tj\nET\n",
+            margin_x + 8.0,
+            pdf_escape(title, 90)
+        ));
+
+        // Summary box
+        c.push_str(&format!("0.945 0.961 0.976 rg\n{margin_x:.1} 524.0 {table_w:.1} 19.0 re f\n"));
+        c.push_str(&format!("0.796 0.835 0.882 RG\n0.5 w\n{margin_x:.1} 524.0 {table_w:.1} 19.0 re S\n"));
+        c.push_str(&format!(
+            "0.118 0.161 0.231 rg\nBT\n/F1 8 Tf\n{:.1} 530.5 Td\n({}) Tj\nET\n",
+            margin_x + 8.0,
+            pdf_escape(summary_line, 145)
+        ));
+
+        // Table header row
+        let mut y = 500.0f64;
+        c.push_str(&format!("0.196 0.255 0.345 rg\n{margin_x:.1} {y:.1} {table_w:.1} {header_h:.1} re f\n"));
+        c.push_str("0.796 0.835 0.882 RG\n0.4 w\n");
+        for (ci, h) in headers.iter().enumerate() {
+            let x = margin_x + (ci as f64) * col_w;
+            c.push_str(&format!("{x:.1} {y:.1} {col_w:.1} {header_h:.1} re S\n"));
+            c.push_str(&format!(
+                "1 1 1 rg\nBT\n/F2 7.5 Tf\n{:.1} {:.1} Td\n({}) Tj\nET\n",
+                x + 3.0,
+                y + 6.0,
+                pdf_escape(h, max_cell_chars)
+            ));
         }
-        content.push_str("ET\n");
+
+        // Table data rows
+        for (ri, (status, vals)) in chunk.iter().enumerate() {
+            y -= row_h;
+            let (r_bg, g_bg, b_bg) = match status.as_str() {
+                "DIFFERENT" => (0.996, 0.886, 0.886),
+                "SOURCE_ONLY" => (0.859, 0.918, 0.996),
+                "TARGET_ONLY" => (0.996, 0.953, 0.780),
+                _ if ri % 2 == 1 => (0.973, 0.980, 0.988),
+                _ => (1.0, 1.0, 1.0),
+            };
+            c.push_str(&format!("{r_bg:.3} {g_bg:.3} {b_bg:.3} rg\n{margin_x:.1} {y:.1} {table_w:.1} {row_h:.1} re f\n"));
+            c.push_str("0.82 0.85 0.89 RG\n0.35 w\n");
+            for ci in 0..col_count {
+                let x = margin_x + (ci as f64) * col_w;
+                let txt = vals.get(ci).map(String::as_str).unwrap_or("");
+                c.push_str(&format!("{x:.1} {y:.1} {col_w:.1} {row_h:.1} re S\n"));
+                let font_tag = if ci == 0 { "/F2" } else { "/F1" };
+                c.push_str(&format!(
+                    "0.08 0.11 0.16 rg\nBT\n{font_tag} 7 Tf\n{:.1} {:.1} Td\n({}) Tj\nET\n",
+                    x + 3.0,
+                    y + 5.0,
+                    pdf_escape(txt, max_cell_chars)
+                ));
+            }
+        }
+
+        // Page footer
+        let footer = format!("Generated by DarkoSync   |   Page {} of {}", page_idx + 1, page_count);
+        c.push_str(&format!(
+            "0.4 0.45 0.52 rg\nBT\n/F1 7.5 Tf\n{margin_x:.1} 16.0 Td\n({}) Tj\nET\n",
+            pdf_escape(&footer, 100)
+        ));
 
         let page_obj = format!(
-            "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] /Contents {content_id} 0 R /Resources << /Font << /F1 {font_obj_id} 0 R >> >> >>\nendobj\n"
+            "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] /Contents {content_id} 0 R /Resources << /Font << /F1 {font_regular_id} 0 R /F2 {font_bold_id} 0 R >> >> >>\nendobj\n"
         );
         let content_obj = format!(
             "{content_id} 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
-            content.len(),
-            content
+            c.len(),
+            c
         );
         offsets.push(pdf.len());
         pdf.extend_from_slice(page_obj.as_bytes());
@@ -191,9 +274,12 @@ fn build_multipage_landscape_pdf(lines: &[String]) -> Vec<u8> {
         pdf.extend_from_slice(content_obj.as_bytes());
     }
 
-    let font_obj = format!("{font_obj_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n");
+    let font1 = format!("{font_regular_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+    let font2 = format!("{font_bold_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n");
     offsets.push(pdf.len());
-    pdf.extend_from_slice(font_obj.as_bytes());
+    pdf.extend_from_slice(font1.as_bytes());
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(font2.as_bytes());
 
     let xref_pos = pdf.len();
     pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());

@@ -323,25 +323,19 @@ async fn execute_query(State(state): State<AppState>, Json(body): Json<Value>) -
         || upper.contains(" RETURNING ");
 
     if is_select {
-        match db_drivers::execute_query_rows(&spec, &state.ssh, sql).await {
-            Ok((cols, rows)) => {
-                ndjson.push_str(&json!({ "type": "columns", "data": cols }).to_string());
-                ndjson.push('\n');
-                let total = rows.len();
-                for r in rows {
-                    ndjson.push_str(&json!({ "type": "row", "data": r }).to_string());
-                    ndjson.push('\n');
-                }
-                ndjson.push_str(
-                    &json!({ "type": "summary", "data": { "totalRows": total } }).to_string(),
-                );
-                ndjson.push('\n');
-            }
-            Err(e) => {
-                ndjson.push_str(&json!({ "type": "error", "message": e }).to_string());
-                ndjson.push('\n');
-            }
-        }
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(256);
+        let ssh_c = state.ssh.clone();
+        let sql_owned = sql.to_string();
+        tokio::spawn(async move {
+            db_drivers::stream_query_ndjson(&spec, &ssh_c, &sql_owned, tx).await;
+        });
+        let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/event-stream;charset=UTF-8")],
+            axum::body::Body::from_stream(stream),
+        )
+            .into_response();
     } else {
         match db_drivers::execute_statement(&spec, &state.ssh, sql).await {
             Ok(affected) => {
@@ -515,50 +509,50 @@ fn wrap_paginated_query(spec: &db_drivers::TargetConnSpec, sql: &str, limit: usi
 async fn compare_stream(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     match run_compare_internal(&state, &body, None).await {
         Ok((out, _, _)) => {
-            let mut ndjson = String::new();
-            ndjson.push_str(&json!({ "type": "columns", "data": out.columns }).to_string());
-            ndjson.push('\n');
-
-            for row in &out.rows {
-                if row.status == "MATCH" {
-                    let vals: Vec<Value> = out
-                        .columns
-                        .iter()
-                        .map(|c| {
-                            row.cells
-                                .get(c)
-                                .and_then(|v| v.get("sourceValue"))
-                                .cloned()
-                                .unwrap_or(Value::Null)
-                        })
-                        .collect();
-                    ndjson.push_str(
-                        &json!({ "type": "m", "k": row.row_key, "v": vals }).to_string(),
-                    );
-                } else {
-                    ndjson.push_str(&json!({ "type": "row", "data": row }).to_string());
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(256);
+            tokio::spawn(async move {
+                if tx.send(Ok(format!("{}\n", json!({ "type": "columns", "data": out.columns })))).await.is_err() {
+                    return;
                 }
-                ndjson.push('\n');
-            }
-
-            let total_diffs = out.different_count + out.source_only_count + out.target_only_count;
-            ndjson.push_str(
-                &json!({
-                    "type": "summary",
-                    "data": {
-                        "totalSourceRows": out.total_source_rows,
-                        "totalTargetRows": out.total_target_rows,
-                        "totalDifferences": total_diffs
+                for row in &out.rows {
+                    let line = if row.status == "MATCH" {
+                        let vals: Vec<Value> = out
+                            .columns
+                            .iter()
+                            .map(|c| {
+                                row.cells
+                                    .get(c)
+                                    .and_then(|v| v.get("sourceValue"))
+                                    .cloned()
+                                    .unwrap_or(Value::Null)
+                            })
+                            .collect();
+                        format!("{}\n", json!({ "type": "m", "k": row.row_key, "v": vals }))
+                    } else {
+                        format!("{}\n", json!({ "type": "row", "data": row }))
+                    };
+                    if tx.send(Ok(line)).await.is_err() {
+                        return;
                     }
-                })
-                .to_string(),
-            );
-            ndjson.push('\n');
-
+                }
+                let total_diffs = out.different_count + out.source_only_count + out.target_only_count;
+                let _ = tx.send(Ok(format!(
+                    "{}\n",
+                    json!({
+                        "type": "summary",
+                        "data": {
+                            "totalSourceRows": out.total_source_rows,
+                            "totalTargetRows": out.total_target_rows,
+                            "totalDifferences": total_diffs
+                        }
+                    })
+                ))).await;
+            });
+            let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
             (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/octet-stream")],
-                ndjson,
+                axum::body::Body::from_stream(stream),
             )
                 .into_response()
         }

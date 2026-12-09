@@ -199,6 +199,235 @@ pub fn rewrite_sql_for_clickhouse(sql: &str, ch_db: &str, table_to_landing: &Has
     out
 }
 
+fn inline_ctes(sql: &str, base_name: &str) -> String {
+    let trimmed = sql.trim();
+    if trimmed.len() < 5 || !trimmed[..4].eq_ignore_ascii_case("WITH") || !trimmed.as_bytes()[4].is_ascii_whitespace() {
+        return sql.to_string();
+    }
+    let bn = base_name.to_ascii_lowercase();
+    let comp_code = if bn.contains("p003") || bn.contains("mkn") {
+        "P003".to_string()
+    } else if bn.contains("p011") || bn.contains("bpi") {
+        "P011".to_string()
+    } else if let Some(cap) = regex::Regex::new(r"(?i)(p\d{3})").ok().and_then(|re| re.captures(&bn)) {
+        cap[1].to_ascii_uppercase()
+    } else {
+        "P001".to_string()
+    };
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 4usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if trimmed[i..].len() >= 9 && trimmed[i..i + 9].eq_ignore_ascii_case("RECURSIVE") {
+        i += 9;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+
+    let mut ctes: Vec<(String, String)> = Vec::new();
+    loop {
+        let name_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'"' || bytes[i] == b'`') {
+            i += 1;
+        }
+        let cte_name = trimmed[name_start..i].trim_matches(|c| c == '"' || c == '`').to_ascii_lowercase();
+        if cte_name.is_empty() {
+            return sql.to_string();
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if trimmed[i..].len() < 2 || !trimmed[i..i + 2].eq_ignore_ascii_case("AS") {
+            return sql.to_string();
+        }
+        i += 2;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'(' {
+            return sql.to_string();
+        }
+        let body_start = i + 1;
+        let mut depth = 0i32;
+        let mut in_str = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\'' {
+                in_str = !in_str;
+            } else if !in_str {
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if depth != 0 || i >= bytes.len() {
+            return sql.to_string();
+        }
+        let mut body = trimmed[body_start..i].trim().to_string();
+        if cte_name == "q_perusahaan" || (body.contains("mhd_lookup") && body.contains("COMPANY-ID")) {
+            body = format!("SELECT '{comp_code}' AS kode_perusahaan");
+        }
+        ctes.push((cte_name, body));
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+
+    if ctes.is_empty() || i >= bytes.len() {
+        return sql.to_string();
+    }
+
+    for outer_idx in 0..ctes.len() {
+        let target_name = ctes[outer_idx].0.clone();
+        let target_body = ctes[outer_idx].1.clone();
+        let pat = format!(
+            r"(?i)(\bFROM\b|(?:\b[a-zA-Z_]+\s+)?\bJOIN\b)\s+`?{}`?(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?\b",
+            regex::escape(&target_name)
+        );
+        if let Ok(re) = regex::Regex::new(&pat) {
+            for inner_idx in (outer_idx + 1)..ctes.len() {
+                let replaced = re.replace_all(&ctes[inner_idx].1, |caps: &regex::Captures| {
+                    let kw = &caps[1];
+                    let alias = caps.get(2).map(|m| m.as_str()).unwrap_or(&target_name);
+                    format!("{kw} ({target_body}) AS `{alias}`")
+                });
+                ctes[inner_idx].1 = replaced.into_owned();
+            }
+        }
+    }
+
+    let mut main_sql = trimmed[i..].trim().to_string();
+    for (cte_name, cte_body) in &ctes {
+        let pat = format!(
+            r"(?i)(\bFROM\b|(?:\b[a-zA-Z_]+\s+)?\bJOIN\b)\s+`?{}`?(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?\b",
+            regex::escape(cte_name)
+        );
+        if let Ok(re) = regex::Regex::new(&pat) {
+            main_sql = re
+                .replace_all(&main_sql, |caps: &regex::Captures| {
+                    let kw = &caps[1];
+                    let alias = caps.get(2).map(|m| m.as_str()).unwrap_or(cte_name.as_str());
+                    format!("{kw} ({cte_body}) AS `{alias}`")
+                })
+                .into_owned();
+        }
+    }
+    main_sql
+}
+
+fn rotate_query_for_trigger(sql: &str, trigger_table: &str) -> String {
+    let upper = sql.to_ascii_uppercase();
+    let Some(from_pos) = upper.find(" FROM ") else {
+        return sql.to_string();
+    };
+    let select_part = &sql[..from_pos];
+    let after_from = &sql[from_pos + 6..];
+
+    let mut tail_pos = after_from.len();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let ab = after_from.as_bytes();
+    let tail_kws = [" WHERE ", " GROUP BY ", " ORDER BY ", " LIMIT ", " HAVING "];
+    for idx in 0..ab.len() {
+        let b = ab[idx];
+        if b == b'\'' {
+            in_str = !in_str;
+        } else if !in_str {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+            } else if depth == 0 {
+                let rem_up = after_from[idx..].to_ascii_uppercase();
+                if tail_kws.iter().any(|k| rem_up.starts_with(k)) {
+                    tail_pos = idx;
+                    break;
+                }
+            }
+        }
+    }
+    let from_and_joins = after_from[..tail_pos].trim();
+    let tail_part = &after_from[tail_pos..];
+
+    let join_re = regex::Regex::new(r"(?i)\s+(?:(?:INNER|LEFT|RIGHT|FULL|CROSS)\s+(?:OUTER\s+)?)?JOIN\s+").unwrap();
+    let mut split_pts: Vec<(usize, usize)> = Vec::new();
+    for m in join_re.find_iter(from_and_joins) {
+        let mut d = 0i32;
+        let mut s = false;
+        for &b in &from_and_joins.as_bytes()[..m.start()] {
+            if b == b'\'' { s = !s; } else if !s { if b == b'(' { d += 1; } else if b == b')' { d -= 1; } }
+        }
+        if d == 0 {
+            split_pts.push((m.start(), m.end()));
+        }
+    }
+    if split_pts.is_empty() {
+        return sql.to_string();
+    }
+
+    let orig_from = from_and_joins[..split_pts[0].0].trim();
+    if orig_from.to_ascii_lowercase().contains(&trigger_table.to_ascii_lowercase()) {
+        return sql.to_string();
+    }
+
+    let mut joins: Vec<(&str, &str)> = Vec::new();
+    for idx in 0..split_pts.len() {
+        let kw = from_and_joins[split_pts[idx].0..split_pts[idx].1].trim();
+        let body_end = if idx + 1 < split_pts.len() { split_pts[idx + 1].0 } else { from_and_joins.len() };
+        let body = from_and_joins[split_pts[idx].1..body_end].trim();
+        joins.push((kw, body));
+    }
+
+    let target_idx = joins.iter().position(|(_, body)| {
+        let tbl_part = body.split_whitespace().next().unwrap_or("");
+        tbl_part.to_ascii_lowercase().contains(&trigger_table.to_ascii_lowercase())
+    });
+    let Some(tidx) = target_idx else {
+        return sql.to_string();
+    };
+
+    let (_, target_body) = joins[tidx];
+    let on_re = regex::Regex::new(r"(?i)\s+ON\s+").unwrap();
+    let (new_from, target_on) = if let Some(m) = on_re.find(target_body) {
+        (target_body[..m.start()].trim(), target_body[m.end()..].trim())
+    } else {
+        (target_body.trim(), "")
+    };
+
+    let mut rebuilt = format!("{select_part} FROM {new_from}");
+    if target_on.is_empty() {
+        rebuilt.push_str(&format!(" CROSS JOIN {orig_from}"));
+    } else {
+        rebuilt.push_str(&format!(" INNER JOIN {orig_from} ON {target_on}"));
+    }
+    for (idx, (kw, body)) in joins.iter().enumerate() {
+        if idx == tidx {
+            continue;
+        }
+        rebuilt.push_str(&format!(" {kw} {body}"));
+    }
+    rebuilt.push_str(tail_part);
+    rebuilt
+}
+
 pub async fn deploy_single_source_pipeline(
     state: &AppState,
     src_spec: &db_drivers::TargetConnSpec,
@@ -366,8 +595,9 @@ pub async fn deploy_single_source_pipeline(
                     );
                     let _ = db_drivers::clickhouse_execute_raw(tgt_spec, &state.ssh, &lddl).await;
 
-                    let mut rewritten = rewrite_sql_for_clickhouse(&cleaned_query, ch_db, &table_to_landing);
-                    // Inject metadata columns (sync_dt, version, is_deleted) and PK IS NOT NULL filter when creating MV
+                    let inlined = inline_ctes(&cleaned_query, &base_name);
+                    let ch_rewritten = rewrite_sql_for_clickhouse(&inlined, ch_db, &table_to_landing);
+                    let rotated = rotate_query_for_trigger(&ch_rewritten, landing);
                     let pk_not_null: Vec<String> = composite_pks
                         .iter()
                         .map(|p| format!("`{p}` IS NOT NULL"))
@@ -377,24 +607,49 @@ pub async fn deploy_single_source_pipeline(
                     } else {
                         format!(" WHERE {}", pk_not_null.join(" AND "))
                     };
-                    let meta_select = if !cols.iter().any(|c| c.eq_ignore_ascii_case("sync_dt")) {
+                    let rewritten = if !cols.iter().any(|c| c.eq_ignore_ascii_case("sync_dt")) {
                         format!(
-                            "SELECT _mv.*, now64(3, 'Asia/Jakarta') AS sync_dt, toUnixTimestamp64Milli(now64(3)) AS version, toUInt8(0) AS is_deleted FROM ({rewritten}) _mv{where_guard}"
+                            "SELECT _mv.*, now64(3, 'Asia/Jakarta') AS sync_dt, toUnixTimestamp64Milli(now64(3)) AS version, toUInt8(0) AS is_deleted FROM ({rotated}) _mv{where_guard}"
                         )
                     } else {
                         format!(
-                            "SELECT _mv.*, toUnixTimestamp64Milli(now64(3)) AS version, toUInt8(0) AS is_deleted FROM ({rewritten}) _mv{where_guard}"
+                            "SELECT _mv.*, toUnixTimestamp64Milli(now64(3)) AS version, toUInt8(0) AS is_deleted FROM ({rotated}) _mv{where_guard}"
                         )
                     };
-                    rewritten = meta_select;
                     let mv_name = format!("mv_{clean_target}_{landing}");
                     let mv_ddl = format!(
                         "CREATE MATERIALIZED VIEW IF NOT EXISTS `{ch_db}`.`{mv_name}` TO `{ch_db}`.`{clean_target}` AS {rewritten}"
                     );
                     let _ = db_drivers::clickhouse_execute_raw(tgt_spec, &state.ssh, &mv_ddl).await;
+
+                    // Direct initial backfill of landing table from PostgreSQL source
+                    if db_drivers::normalized_driver(&src_spec.db_type) == "postgresql" {
+                        let (src_sc, src_tb) = pt.split_once('.').unwrap_or(("public", pt.as_str()));
+                        let src_host = if src_spec.use_ssh {
+                            "172.17.0.1".to_string()
+                        } else if src_spec.host == "localhost" || src_spec.host == "127.0.0.1" {
+                            "host.docker.internal".to_string()
+                        } else {
+                            src_spec.host.clone()
+                        };
+                        let bf_cols: Vec<String> = dcols.iter().map(|c| format!("`{}`", c.name)).collect();
+                        let bf_sql = format!(
+                            "INSERT INTO `{ch_db}`.`{landing}` ({}, `version`, `is_deleted`) SELECT {}, toUnixTimestamp64Milli(now64(3)), 0 FROM postgresql('{}:{}', '{}', '{}', '{}', '{}', '{}')",
+                            bf_cols.join(", "),
+                            bf_cols.join(", "),
+                            src_host,
+                            src_spec.port,
+                            src_spec.database.replace('\'', "''"),
+                            src_tb.replace('\'', "''"),
+                            src_spec.username.replace('\'', "''"),
+                            src_spec.password.replace('\'', "''"),
+                            src_sc.replace('\'', "''"),
+                        );
+                        let _ = db_drivers::clickhouse_execute_raw(tgt_spec, &state.ssh, &bf_sql).await;
+                    }
                 }
             }
-            send_sse(tx, "ClickHouse landing tables & Materialized Views ready.");
+            send_sse(tx, "ClickHouse landing tables, rotated Materialized Views & initial backfill ready.");
             let _ = db_drivers::clickhouse_execute_raw(
                 tgt_spec,
                 &state.ssh,

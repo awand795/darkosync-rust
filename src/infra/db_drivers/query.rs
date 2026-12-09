@@ -1,4 +1,5 @@
 ﻿use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use futures_util::TryStreamExt;
 use regex::Regex;
 use rust_decimal::Decimal;
 use serde_json::{json, Map, Value};
@@ -10,6 +11,114 @@ use tiberius::ColumnData;
 use uuid::Uuid;
 use super::{clickhouse::*, spec::*};
 use crate::infra::ssh_tunnel::SshTunnelManager;
+
+pub async fn stream_query_ndjson(
+    spec: &TargetConnSpec,
+    ssh_mgr: &SshTunnelManager,
+    sql: &str,
+    tx: tokio::sync::mpsc::Sender<Result<String, std::io::Error>>,
+) {
+    let trimmed = sql.trim();
+    match normalized_driver(&spec.db_type).as_str() {
+        "postgresql" => {
+            let pool = match connect_pg(spec, ssh_mgr).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(Ok(format!("{}\n", json!({ "type": "error", "message": e })))).await;
+                    return;
+                }
+            };
+            let mut stream = sqlx::query(trimmed).fetch(&pool);
+            let mut cols_sent = false;
+            let mut total = 0usize;
+            loop {
+                match stream.try_next().await {
+                    Ok(Some(row)) => {
+                        let (cols, mut decoded) = decode_pg_rows(&[row]);
+                        if !cols_sent {
+                            if tx.send(Ok(format!("{}\n", json!({ "type": "columns", "data": cols })))).await.is_err() {
+                                return;
+                            }
+                            cols_sent = true;
+                        }
+                        if let Some(obj) = decoded.pop() {
+                            total += 1;
+                            if tx.send(Ok(format!("{}\n", json!({ "type": "row", "data": obj })))).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx.send(Ok(format!("{}\n", json!({ "type": "error", "message": format!("{e}") })))).await;
+                        return;
+                    }
+                }
+            }
+            if !cols_sent {
+                let _ = tx.send(Ok(format!("{}\n", json!({ "type": "columns", "data": [] })))).await;
+            }
+            let _ = tx.send(Ok(format!("{}\n", json!({ "type": "summary", "data": { "totalRows": total } })))).await;
+        }
+        "mysql" | "mariadb" => {
+            let pool = match connect_mysql(spec, ssh_mgr).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(Ok(format!("{}\n", json!({ "type": "error", "message": e })))).await;
+                    return;
+                }
+            };
+            let mut stream = sqlx::query(trimmed).fetch(&pool);
+            let mut cols_sent = false;
+            let mut total = 0usize;
+            loop {
+                match stream.try_next().await {
+                    Ok(Some(row)) => {
+                        let (cols, mut decoded) = decode_mysql_rows(&[row]);
+                        if !cols_sent {
+                            if tx.send(Ok(format!("{}\n", json!({ "type": "columns", "data": cols })))).await.is_err() {
+                                return;
+                            }
+                            cols_sent = true;
+                        }
+                        if let Some(obj) = decoded.pop() {
+                            total += 1;
+                            if tx.send(Ok(format!("{}\n", json!({ "type": "row", "data": obj })))).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx.send(Ok(format!("{}\n", json!({ "type": "error", "message": format!("{e}") })))).await;
+                        return;
+                    }
+                }
+            }
+            if !cols_sent {
+                let _ = tx.send(Ok(format!("{}\n", json!({ "type": "columns", "data": [] })))).await;
+            }
+            let _ = tx.send(Ok(format!("{}\n", json!({ "type": "summary", "data": { "totalRows": total } })))).await;
+        }
+        _ => match execute_query_rows(spec, ssh_mgr, trimmed).await {
+            Ok((cols, rows)) => {
+                if tx.send(Ok(format!("{}\n", json!({ "type": "columns", "data": cols })))).await.is_err() {
+                    return;
+                }
+                let total = rows.len();
+                for r in rows {
+                    if tx.send(Ok(format!("{}\n", json!({ "type": "row", "data": r })))).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = tx.send(Ok(format!("{}\n", json!({ "type": "summary", "data": { "totalRows": total } })))).await;
+            }
+            Err(e) => {
+                let _ = tx.send(Ok(format!("{}\n", json!({ "type": "error", "message": e })))).await;
+            }
+        },
+    }
+}
 
 pub async fn execute_query_rows(
     spec: &TargetConnSpec,
