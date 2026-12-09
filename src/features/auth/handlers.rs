@@ -603,7 +603,7 @@ pub(super) async fn change_password_app(
     headers: HeaderMap,
     body: Json<Value>,
 ) -> impl IntoResponse {
-    let app = match resolve_app(&state.pg, Some(&app_id)).await {
+    let app = match super::apps::load_auth_app(&state.pg, &app_id).await {
         Ok(a) if a.is_active => a,
         _ => return (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Aplikasi tidak ditemukan atau tidak aktif." }))),
     };
