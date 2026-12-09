@@ -216,7 +216,13 @@ pub async fn deploy_single_source_pipeline(
     let phys_tables = extract_query_tables(query);
 
     send_sse(tx, format!("Inspecting query columns on source [{}] ({base_name})...", src_spec.database));
-    let preview_sql = format!("SELECT * FROM ({}) _dwh_q LIMIT 1", query.trim().trim_end_matches(';'));
+    let union_semi_re = regex::Regex::new(r"(?i);\s*UNION\b").unwrap();
+    let cleaned_query = union_semi_re.replace_all(query.trim().trim_end_matches(';'), "\nUNION").to_string();
+    let preview_sql = if db_drivers::normalized_driver(&src_spec.db_type) == "sqlserver" {
+        format!("SELECT TOP 0 * FROM ({cleaned_query}) _dwh_q")
+    } else {
+        format!("SELECT * FROM ({cleaned_query}) _dwh_q LIMIT 1")
+    };
     let (cols, _) = db_drivers::execute_query_rows(src_spec, &state.ssh, &preview_sql).await?;
     if cols.is_empty() {
         return Err("Query returned 0 columns".into());
@@ -360,7 +366,27 @@ pub async fn deploy_single_source_pipeline(
                     );
                     let _ = db_drivers::clickhouse_execute_raw(tgt_spec, &state.ssh, &lddl).await;
 
-                    let rewritten = rewrite_sql_for_clickhouse(query, ch_db, &table_to_landing);
+                    let mut rewritten = rewrite_sql_for_clickhouse(&cleaned_query, ch_db, &table_to_landing);
+                    // Inject metadata columns (sync_dt, version, is_deleted) and PK IS NOT NULL filter when creating MV
+                    let pk_not_null: Vec<String> = composite_pks
+                        .iter()
+                        .map(|p| format!("`{p}` IS NOT NULL"))
+                        .collect();
+                    let where_guard = if pk_not_null.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" WHERE {}", pk_not_null.join(" AND "))
+                    };
+                    let meta_select = if !cols.iter().any(|c| c.eq_ignore_ascii_case("sync_dt")) {
+                        format!(
+                            "SELECT _mv.*, now64(3, 'Asia/Jakarta') AS sync_dt, toUnixTimestamp64Milli(now64(3)) AS version, toUInt8(0) AS is_deleted FROM ({rewritten}) _mv{where_guard}"
+                        )
+                    } else {
+                        format!(
+                            "SELECT _mv.*, toUnixTimestamp64Milli(now64(3)) AS version, toUInt8(0) AS is_deleted FROM ({rewritten}) _mv{where_guard}"
+                        )
+                    };
+                    rewritten = meta_select;
                     let mv_name = format!("mv_{clean_target}_{landing}");
                     let mv_ddl = format!(
                         "CREATE MATERIALIZED VIEW IF NOT EXISTS `{ch_db}`.`{mv_name}` TO `{ch_db}`.`{clean_target}` AS {rewritten}"
@@ -369,13 +395,32 @@ pub async fn deploy_single_source_pipeline(
                 }
             }
             send_sse(tx, "ClickHouse landing tables & Materialized Views ready.");
+            let _ = db_drivers::clickhouse_execute_raw(
+                tgt_spec,
+                &state.ssh,
+                &format!("OPTIMIZE TABLE `{ch_db}`.`{clean_target}` FINAL DEDUPLICATE"),
+            )
+            .await;
         }
     } else if tgt_drv == "postgresql" {
         let schema = if ch_db.trim().is_empty() || ch_db == "default" { "public" } else { ch_db };
         let _ = db_drivers::execute_statement(tgt_spec, &state.ssh, &format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\"")).await;
         let col_defs: Vec<String> = cols
             .iter()
-            .map(|c| format!("\"{c}\" TEXT"))
+            .map(|c| {
+                let ch_ty = col_types.get(&c.to_ascii_lowercase()).map(String::as_str).unwrap_or("String");
+                let pg_ty = match ch_ty {
+                    "Int64" => "BIGINT",
+                    "Int32" => "INTEGER",
+                    "Float64" => "DOUBLE PRECISION",
+                    "Decimal(38, 10)" => "NUMERIC",
+                    "Bool" | "UInt8" => "BOOLEAN",
+                    "Date" => "DATE",
+                    t if t.starts_with("DateTime") => "TIMESTAMPTZ",
+                    _ => "TEXT",
+                };
+                format!("\"{c}\" {pg_ty}")
+            })
             .chain(std::iter::once("sync_dt TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP".into()))
             .chain(std::iter::once("is_deleted BOOLEAN DEFAULT FALSE".into()))
             .collect();
@@ -542,14 +587,21 @@ pub async fn deploy_single_source_pipeline(
             "connector.class": "io.debezium.connector.jdbc.JdbcSinkConnector",
             "tasks.max": "1",
             "topics": topics_csv,
-            "connection.url": format!("jdbc:postgresql://{}:{}/{}", tgt_spec.host, tgt_spec.port, tgt_spec.database),
+            "connection.url": format!("jdbc:postgresql://{}:{}/{}?currentSchema={schema}", tgt_spec.host, tgt_spec.port, tgt_spec.database),
             "connection.username": tgt_spec.username,
             "connection.password": tgt_spec.password,
             "insert.mode": "upsert",
             "delete.enabled": "true",
             "primary.key.mode": "record_key",
             "schema.evolution": "basic",
-            "table.name.format": format!("{schema}.{clean_target}")
+            "table.name.format": format!("{schema}.{clean_target}"),
+            "errors.tolerance": "all",
+            "errors.log.enable": "true",
+            "consumer.override.auto.offset.reset": "earliest",
+            "transforms": "unwrap",
+            "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+            "transforms.unwrap.drop.tombstones": "false",
+            "transforms.unwrap.delete.handling.mode": "rewrite"
         });
         register_connector(state, &sink_conn_name, &pg_sink_cfg).await?;
     } else {

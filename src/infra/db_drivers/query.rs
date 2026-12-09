@@ -103,6 +103,128 @@ pub async fn execute_statement(
     }
 }
 
+pub async fn execute_statements_in_tx(
+    spec: &TargetConnSpec,
+    ssh_mgr: &SshTunnelManager,
+    stmts: &[String],
+) -> Result<u64, String> {
+    if stmts.is_empty() {
+        return Ok(0);
+    }
+    match normalized_driver(&spec.db_type).as_str() {
+        "postgresql" => {
+            let pool = connect_pg(spec, ssh_mgr).await?;
+            let mut tx = pool.begin().await.map_err(|e| format!("{e}"))?;
+            let mut total = 0u64;
+            for sql in stmts {
+                let res = sqlx::query(sql.trim())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("{e}"))?;
+                total += res.rows_affected();
+            }
+            tx.commit().await.map_err(|e| format!("{e}"))?;
+            Ok(total)
+        }
+        "mysql" | "mariadb" => {
+            let pool = connect_mysql(spec, ssh_mgr).await?;
+            let mut tx = pool.begin().await.map_err(|e| format!("{e}"))?;
+            let mut total = 0u64;
+            for sql in stmts {
+                let res = sqlx::query(sql.trim())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("{e}"))?;
+                total += res.rows_affected();
+            }
+            tx.commit().await.map_err(|e| format!("{e}"))?;
+            Ok(total)
+        }
+        _ => {
+            let mut total = 0u64;
+            for sql in stmts {
+                total += execute_statement(spec, ssh_mgr, sql).await?;
+            }
+            Ok(total)
+        }
+    }
+}
+
+pub async fn execute_named_statements_in_tx(
+    spec: &TargetConnSpec,
+    ssh_mgr: &SshTunnelManager,
+    stmts: &[String],
+    params: &HashMap<String, Value>,
+) -> Result<NamedExecResult, String> {
+    let drv = normalized_driver(&spec.db_type);
+    if drv == "postgresql" && stmts.len() > 1 {
+        let pool = connect_pg(spec, ssh_mgr).await?;
+        let mut tx = pool.begin().await.map_err(|e| format!("{e}"))?;
+        let mut total_affected = 0u64;
+        let mut all_rows: Vec<Map<String, Value>> = Vec::new();
+        for stmt in stmts {
+            let (rendered_sql, bound_values) = bind_named_parameters(stmt, params, &drv);
+            if !rendered_sql.to_ascii_uppercase().contains("RETURNING") {
+                let mut q = sqlx::query(&rendered_sql);
+                for v in &bound_values {
+                    q = bind_pg_val(q, v);
+                }
+                let res = q.execute(&mut *tx).await.map_err(|e| format!("{e}"))?;
+                total_affected += res.rows_affected();
+            } else {
+                let mut q = sqlx::query(&rendered_sql);
+                for v in &bound_values {
+                    q = bind_pg_val(q, v);
+                }
+                let rows = q.fetch_all(&mut *tx).await.map_err(|e| format!("{e}"))?;
+                let (_, decoded) = decode_pg_rows(&rows);
+                total_affected += decoded.len() as u64;
+                all_rows.extend(decoded);
+            }
+        }
+        tx.commit().await.map_err(|e| format!("{e}"))?;
+        let has_rs = !all_rows.is_empty();
+        return Ok(NamedExecResult {
+            rows: all_rows,
+            rows_affected: total_affected,
+            has_result_set: has_rs,
+        });
+    }
+    if (drv == "mysql" || drv == "mariadb") && stmts.len() > 1 {
+        let pool = connect_mysql(spec, ssh_mgr).await?;
+        let mut tx = pool.begin().await.map_err(|e| format!("{e}"))?;
+        let mut total_affected = 0u64;
+        for stmt in stmts {
+            let (rendered_sql, bound_values) = bind_named_parameters(stmt, params, &drv);
+            let mut q = sqlx::query(&rendered_sql);
+            for v in &bound_values {
+                q = bind_mysql_val(q, v);
+            }
+            let res = q.execute(&mut *tx).await.map_err(|e| format!("{e}"))?;
+            total_affected += res.rows_affected();
+        }
+        tx.commit().await.map_err(|e| format!("{e}"))?;
+        return Ok(NamedExecResult {
+            rows: Vec::new(),
+            rows_affected: total_affected,
+            has_result_set: false,
+        });
+    }
+    let mut total_affected = 0u64;
+    let mut all_rows = Vec::new();
+    for stmt in stmts {
+        let r = execute_named_sql(spec, ssh_mgr, stmt, params, true).await?;
+        total_affected += r.rows_affected;
+        all_rows.extend(r.rows);
+    }
+    let has_rs = !all_rows.is_empty();
+    Ok(NamedExecResult {
+        rows: all_rows,
+        rows_affected: total_affected,
+        has_result_set: has_rs,
+    })
+}
+
 /// Replaces `:param_name` (skipping PostgreSQL `::type` casts and `'quoted'` strings) safely across all 5 drivers.
 pub async fn execute_named_sql(
     spec: &TargetConnSpec,

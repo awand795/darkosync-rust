@@ -301,12 +301,26 @@ async fn execute_query(State(state): State<AppState>, Json(body): Json<Value>) -
         }
     };
 
-    let upper = sql.to_ascii_uppercase();
+    let stripped_sql = {
+        let mut s = sql.trim_start();
+        loop {
+            if let Some(rest) = s.strip_prefix("--") {
+                s = rest.split_once('\n').map(|(_, after)| after).unwrap_or("").trim_start();
+            } else if let Some(rest) = s.strip_prefix("/*") {
+                s = rest.split_once("*/").map(|(_, after)| after).unwrap_or("").trim_start();
+            } else {
+                break;
+            }
+        }
+        s
+    };
+    let upper = stripped_sql.to_ascii_uppercase();
     let is_select = upper.starts_with("SELECT")
         || upper.starts_with("WITH")
         || upper.starts_with("SHOW")
         || upper.starts_with("DESCRIBE")
-        || upper.starts_with("EXPLAIN");
+        || upper.starts_with("EXPLAIN")
+        || upper.contains(" RETURNING ");
 
     if is_select {
         match db_drivers::execute_query_rows(&spec, &state.ssh, sql).await {
@@ -682,13 +696,11 @@ async fn data_sync(State(state): State<AppState>, Json(body): Json<Value>) -> im
                     })),
                 );
             }
-            for sql in stmts {
-                if let Err(e) = db_drivers::execute_statement(&tgt_spec, &state.ssh, &sql).await {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "success": false, "message": format!("Sync gagal: {e}") })),
-                    );
-                }
+            if let Err(e) = db_drivers::execute_statements_in_tx(&tgt_spec, &state.ssh, &stmts).await {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "success": false, "message": format!("Sync gagal (rolled back): {e}") })),
+                );
             }
             (
                 StatusCode::OK,

@@ -766,8 +766,6 @@ pub(super) async fn execute_endpoint_pipeline(
             && (upper.contains("INSERT") || upper.contains("UPDATE") || upper.contains("DELETE")));
 
     if is_mutation {
-        let mut total_affected = 0u64;
-        let mut returned_rows: Vec<Value> = Vec::new();
         let mut stmts: Vec<String> = Vec::new();
         let mut cur = String::new();
         let mut in_single_quote = false;
@@ -794,23 +792,16 @@ pub(super) async fn execute_endpoint_pipeline(
         if !tail.is_empty() {
             stmts.push(tail);
         }
-        for stmt in &stmts {
-            match db_drivers::execute_named_sql(&spec, &state.ssh, stmt, &all_params, true).await {
-                Ok(r) => {
-                    total_affected += r.rows_affected;
-                    for row in r.rows {
-                        returned_rows.push(Value::Object(row));
-                    }
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "success": false, "error": "SQL Error", "message": e })),
-                    )
-                        .into_response();
-                }
+        let (total_affected, returned_rows) = match db_drivers::execute_named_statements_in_tx(&spec, &state.ssh, &stmts, &all_params).await {
+            Ok(r) => (r.rows_affected, r.rows.into_iter().map(Value::Object).collect::<Vec<Value>>()),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "success": false, "error": "SQL Error", "message": e })),
+                )
+                    .into_response();
             }
-        }
+        };
 
         let op = if upper.starts_with("INSERT") {
             "INSERT"

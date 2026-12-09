@@ -354,11 +354,84 @@ pub(super) async fn update_pipeline_query(
             let ch_db: String = r.try_get::<Option<String>, _>("target_database").ok().flatten().unwrap_or_else(|| "default".into());
             let src_id: String = r.try_get::<Option<String>, _>("source_connection_id").ok().flatten().unwrap_or_default();
             let tgt_id: String = r.try_get::<Option<String>, _>("target_connection_id").ok().flatten().unwrap_or_default();
-            if let (Ok(src), Ok(tgt)) = (
-                db_drivers::load_conn_spec_by_id(&state.pg, &src_id).await,
-                db_drivers::load_conn_spec_by_id(&state.pg, &tgt_id).await,
-            ) {
-                let _ = deploy_single_source_pipeline(&state, &src, &tgt, new_q, &target_table, &ch_db, &deploy_id, &src_id, &[], &tx).await;
+            let all_ids: String = r.try_get::<Option<String>, _>("source_connection_ids").ok().flatten().unwrap_or_else(|| src_id.clone());
+            let mut all_src_ids: Vec<String> = all_ids
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !src_id.trim().is_empty() && !all_src_ids.iter().any(|x| x == &src_id) {
+                all_src_ids.insert(0, src_id.clone());
+            }
+            if let Ok(tgt) = db_drivers::load_conn_spec_by_id(&state.pg, &tgt_id).await {
+                if db_drivers::normalized_driver(&tgt.db_type) == "clickhouse" && !target_table.is_empty() {
+                    // Diff existing ClickHouse columns vs new query columns and ALTER TABLE ADD/DROP
+                    if let Some(first_sid) = all_src_ids.first() {
+                        if let Ok(first_src) = db_drivers::load_conn_spec_by_id(&state.pg, first_sid).await {
+                            let preview_sql = format!("SELECT * FROM ({}) _upd_q LIMIT 1", new_q.trim().trim_end_matches(';'));
+                            if let Ok((new_cols, _)) = db_drivers::execute_query_rows(&first_src, &state.ssh, &preview_sql).await {
+                                if let Ok(desc_res) = db_drivers::clickhouse_query_json(
+                                    &tgt,
+                                    &state.ssh,
+                                    &format!("DESCRIBE TABLE `{ch_db}`.`{target_table}`"),
+                                ).await {
+                                    let existing_cols: HashSet<String> = desc_res["data"]
+                                        .as_array()
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|c| c["name"].as_str().map(|s| s.to_ascii_lowercase()))
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    let new_col_set: HashSet<String> = new_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+                                    for c in &new_cols {
+                                        if !existing_cols.contains(&c.to_ascii_lowercase()) {
+                                            send_sse(&tx, format!("➕ ALTER TABLE ADD COLUMN `{c}`..."));
+                                            let _ = db_drivers::clickhouse_execute_raw(
+                                                &tgt,
+                                                &state.ssh,
+                                                &format!("ALTER TABLE `{ch_db}`.`{target_table}` ADD COLUMN IF NOT EXISTS `{c}` Nullable(String)"),
+                                            ).await;
+                                        }
+                                    }
+                                    for ec in &existing_cols {
+                                        if !new_col_set.contains(ec) && !matches!(ec.as_str(), "sync_dt" | "version" | "is_deleted" | "id") {
+                                            send_sse(&tx, format!("➖ ALTER TABLE DROP COLUMN `{ec}`..."));
+                                            let _ = db_drivers::clickhouse_execute_raw(
+                                                &tgt,
+                                                &state.ssh,
+                                                &format!("ALTER TABLE `{ch_db}`.`{target_table}` DROP COLUMN IF EXISTS `{ec}`"),
+                                            ).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Drop old MVs so they are recreated with the updated query
+                    if let Ok(mv_res) = db_drivers::clickhouse_query_json(
+                        &tgt,
+                        &state.ssh,
+                        &format!("SELECT name FROM system.tables WHERE database = '{ch_db}' AND engine = 'MaterializedView' AND name LIKE 'mv_{target_table}_%'"),
+                    ).await {
+                        if let Some(arr) = mv_res["data"].as_array() {
+                            for mv in arr {
+                                if let Some(mv_name) = mv["name"].as_str() {
+                                    let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &format!("DROP VIEW IF EXISTS `{ch_db}`.`{mv_name}`")).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                for sid in &all_src_ids {
+                    if let Ok(src) = db_drivers::load_conn_spec_by_id(&state.pg, sid).await {
+                        let _ = deploy_single_source_pipeline(&state, &src, &tgt, new_q, &target_table, &ch_db, &deploy_id, &all_ids, &[], &tx).await;
+                    }
+                }
+                if db_drivers::normalized_driver(&tgt.db_type) == "clickhouse" && !target_table.is_empty() {
+                    let _ = db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &format!("OPTIMIZE TABLE `{ch_db}`.`{target_table}` FINAL DEDUPLICATE")).await;
+                }
             }
         }
         send_sse(&tx, "Query updated and saved.");
