@@ -280,6 +280,9 @@ pub(super) async fn update_uploaded_table(
         .and_then(|v| v.as_str())
         .unwrap_or(&old_clean);
     let new_clean = clean_pg_ident(new_raw);
+    if old_clean == "_file_uploads" || new_clean == "_file_uploads" {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Cannot rename system table _file_uploads" })));
+    }
     let desc = body.get("description").and_then(|v| v.as_str()).unwrap_or("");
 
     if new_clean != old_clean {

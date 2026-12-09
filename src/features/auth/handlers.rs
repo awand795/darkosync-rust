@@ -599,10 +599,21 @@ pub(super) async fn change_password_default(
 }
 pub(super) async fn change_password_app(
     state: State<AppState>,
-    Path(_app_id): Path<String>,
+    Path(app_id): Path<String>,
     headers: HeaderMap,
     body: Json<Value>,
 ) -> impl IntoResponse {
+    let app = match resolve_app(&state.pg, Some(&app_id)).await {
+        Ok(a) if a.is_active => a,
+        _ => return (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Aplikasi tidak ditemukan atau tidak aktif." }))),
+    };
+    if let Ok(claims) = extract_bearer_claims(&headers, &state.config.jwt_secret) {
+        if let Some(tok_app) = claims.get("appId").and_then(|v| v.as_str()) {
+            if !tok_app.is_empty() && tok_app != app.id {
+                return (StatusCode::FORBIDDEN, Json(json!({ "success": false, "error": "Token tidak cocok dengan aplikasi ini." })));
+            }
+        }
+    }
     change_password_impl(&state, &headers, body.0).await
 }
 
@@ -633,7 +644,7 @@ pub(super) async fn change_password_impl(
         .unwrap_or_default();
     if !jwt_auth::verify_password(cur_pw, &stored) {
         return (
-            StatusCode::UNAUTHORIZED,
+            StatusCode::BAD_REQUEST,
             Json(json!({ "success": false, "error": "Password saat ini salah." })),
         );
     }

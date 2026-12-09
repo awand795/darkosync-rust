@@ -681,7 +681,9 @@ pub(super) async fn execute_endpoint_pipeline(
             .unwrap_or("")
             .to_string();
 
-        if !jwt_auth::verify_password(&input_pw, &stored_hash) {
+        let pw_ok = jwt_auth::verify_password(&input_pw, &stored_hash)
+            || (!stored_hash.starts_with("$2") && !stored_hash.is_empty() && stored_hash == input_pw);
+        if !pw_ok {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
@@ -693,36 +695,21 @@ pub(super) async fn execute_endpoint_pipeline(
                 .into_response();
         }
 
-        if ep.enable_email_verification {
-            let st_col = ep.verification_status_column.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("is_verified");
-            let is_ver = user_row.get(st_col)
-                .or_else(|| user_row.get("is_verified"))
-                .or_else(|| user_row.get("email_verifikasi"))
-                .map(|v| match v {
-                    Value::Bool(b) => *b,
-                    Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
-                    Value::String(s) => s.eq_ignore_ascii_case("true") || s == "1" || s.eq_ignore_ascii_case("y"),
-                    _ => false,
-                })
-                .unwrap_or(false);
-            if !is_ver {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({
-                        "success": false,
-                        "error": "Forbidden",
-                        "message": "Email belum diverifikasi. Silakan periksa inbox Anda."
-                    })),
-                )
-                    .into_response();
-            }
-        }
-
-        for secret_k in ["password_hash", "password", "passwordHash", "passwd"] {
+        for secret_k in [
+            "password_hash",
+            "password",
+            "passwordHash",
+            "passwd",
+            "email_verification_token",
+            "verification_token",
+        ] {
             user_row.remove(secret_k);
         }
         if !ep.password_hash_column.trim().is_empty() {
             user_row.remove(ep.password_hash_column.trim());
+        }
+        if let Some(vtcol) = ep.verification_token_column.as_deref().filter(|s| !s.trim().is_empty()) {
+            user_row.remove(vtcol.trim());
         }
 
         return match jwt_auth::issue_dynamic_token_pair(
@@ -904,11 +891,19 @@ pub(super) async fn execute_endpoint_pipeline(
             }
         };
 
-        let paged_sql = format!("{clean_sql} LIMIT {limit} OFFSET {offset}");
+        let paged_sql = if db_drivers::normalized_driver(&spec.db_type) == "sqlserver" {
+            if clean_sql.to_ascii_uppercase().contains("ORDER BY") {
+                format!("{clean_sql} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY")
+            } else {
+                format!("{clean_sql} ORDER BY (SELECT NULL) OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY")
+            }
+        } else {
+            format!("{clean_sql} LIMIT {limit} OFFSET {offset}")
+        };
         match db_drivers::execute_named_sql(&spec, &state.ssh, &paged_sql, &all_params, false).await {
             Ok(r) => {
                 let data: Vec<Value> = r.rows.into_iter().map(Value::Object).collect();
-                let total_pages = ((total_records + limit - 1) / limit).max(1);
+                let total_pages = if total_records == 0 { 0 } else { (total_records + limit - 1) / limit };
                 (
                     StatusCode::OK,
                     Json(json!({

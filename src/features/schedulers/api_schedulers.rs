@@ -347,9 +347,36 @@ pub async fn execute_scheduler_http(
     if let Some(dp) = dynamic_params {
         url_str = substitute_template_params(&url_str, dp);
         body_str = substitute_template_params(&body_str, dp);
-        for v in query_map.values_mut() {
-            if let Some(s) = v.as_str() {
-                *v = Value::String(substitute_template_params(s, dp));
+        for (qk, qv) in query_map.iter_mut() {
+            if let Some(s) = qv.as_str() {
+                let sub = substitute_template_params(s, dp);
+                if sub == s {
+                    if let Some(direct) = dp.iter().find(|(dk, _)| dk.eq_ignore_ascii_case(qk)).map(|(_, dv)| dv) {
+                        *qv = Value::String(direct.clone());
+                        continue;
+                    }
+                }
+                *qv = Value::String(sub);
+            }
+        }
+        if let Ok(Value::Object(mut bmap)) = serde_json::from_str::<Value>(&body_str) {
+            let mut modified = false;
+            for (dk, dv) in dp {
+                let plural = format!("{dk}s");
+                for (bk, bv) in bmap.iter_mut() {
+                    if bk.eq_ignore_ascii_case(dk) && bv.is_string() {
+                        *bv = Value::String(dv.clone());
+                        modified = true;
+                    } else if bk.eq_ignore_ascii_case(&plural) && bv.is_array() {
+                        *bv = Value::Array(vec![Value::String(dv.clone())]);
+                        modified = true;
+                    }
+                }
+            }
+            if modified {
+                if let Ok(s) = serde_json::to_string(&Value::Object(bmap)) {
+                    body_str = s;
+                }
             }
         }
         for v in headers_map.values_mut() {
@@ -419,9 +446,17 @@ pub async fn execute_scheduler_http(
         }
         if is_ginee && !ginee_access.is_empty() && !ginee_secret.is_empty() {
             let sig = sign_ginee_hmac(&method_str, &raw_path, &ginee_secret);
+            let country = headers_map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("X-Advai-Country"))
+                .and_then(|(_, v)| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| std::env::var("GINEE_COUNTRY").ok().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| "ID".to_string());
             req = req
                 .header("Authorization", format!("{ginee_access}:{sig}"))
-                .header("X-Advai-Country", "ID");
+                .header("X-Advai-Country", country);
         }
 
         if !body_str.trim().is_empty() && !matches!(method_str.as_str(), "GET" | "HEAD") {
@@ -442,7 +477,13 @@ pub async fn execute_scheduler_http(
                     }
                 }
                 let text = resp.text().await.unwrap_or_default();
-                let busy = status == 429 || status == 502 || status == 503 || status == 504 || text.contains("SERVICE_BUSY");
+                let lower_txt = text.to_ascii_lowercase();
+                let busy = status == 429
+                    || status == 502
+                    || status == 503
+                    || status == 504
+                    || text.contains("SERVICE_BUSY")
+                    || lower_txt.contains("request rate limitation");
                 if busy && attempt < max_attempts {
                     let delay = (1500u64 * (1u64 << (attempt - 1))).min(8000);
                     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -756,7 +797,14 @@ pub async fn execute_trigger_with_params(
         }
         Ok((code, _, body, _)) => {
             let err = format!("HTTP {code}: {}", body.chars().take(200).collect::<String>());
-            if round == 0 {
+            let lower_b = body.to_ascii_lowercase();
+            let retryable = code == 429
+                || code == 502
+                || code == 503
+                || code == 504
+                || body.contains("SERVICE_BUSY")
+                || lower_b.contains("request rate limitation");
+            if round == 0 && retryable {
                 push_trigger_retry_zset(state, scheduler_id, dynamic_params, raw_payload, 1, &err).await;
             }
             Ok(false)
