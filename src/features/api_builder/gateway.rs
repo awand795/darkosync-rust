@@ -575,11 +575,12 @@ async fn execute_single_route(
                                 (k, sv)
                             })
                             .collect();
-                        if let Ok(encoded) = serde_urlencoded::to_string(&pairs) {
-                            req = req.body(encoded);
-                        } else {
-                            req = req.body(rendered_body.clone());
-                        }
+                        let encoded = pairs
+                            .iter()
+                            .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
+                            .collect::<Vec<_>>()
+                            .join("&");
+                        req = req.body(encoded);
                     } else {
                         req = req.body(rendered_body.clone());
                     }

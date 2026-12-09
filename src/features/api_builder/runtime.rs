@@ -286,6 +286,55 @@ pub(super) async fn execute_endpoint_pipeline(
     all_params.entry("current_timestamp".into()).or_insert_with(|| Value::String(now_ts.clone()));
     all_params.entry("current_date".into()).or_insert_with(|| Value::String(today_str));
 
+    // 1b. Parameter schema validation & defaults BEFORE S3 upload (matches Spring Boot)
+    if let Some(param_defs) = ep.parameters.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(Value::Array(defs)) = serde_json::from_str::<Value>(param_defs) {
+            for def in defs {
+                let pname = def["name"].as_str().unwrap_or("").trim();
+                if pname.is_empty() { continue; }
+                let is_missing = match all_params.get(pname) {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(s)) => s.trim().is_empty(),
+                    _ => false,
+                };
+                if is_missing {
+                    if let Some(dval) = def.get("defaultValue").filter(|v| !v.is_null() && v.as_str().map(|s| !s.is_empty()).unwrap_or(true)) {
+                        all_params.insert(pname.to_string(), dval.clone());
+                    }
+                }
+                let reqd = def["required"].as_bool().unwrap_or(false);
+                let val_opt = all_params.get(pname);
+                let still_missing = match val_opt {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(s)) => s.trim().is_empty(),
+                    _ => false,
+                };
+                if reqd && still_missing {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Validation Error", "message": format!("Parameter '{pname}' wajib diisi.") }))).into_response();
+                }
+                if !still_missing {
+                    if let Some(v) = val_opt {
+                        let ptype = def["type"].as_str().unwrap_or("").to_ascii_lowercase();
+                        if (ptype == "integer" || ptype == "int") && v.as_i64().is_none() && v.as_str().and_then(|s| s.parse::<i64>().ok()).is_none() {
+                            return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Validation Error", "message": format!("Parameter '{pname}' harus berupa integer.") }))).into_response();
+                        }
+                        if (ptype == "number" || ptype == "float" || ptype == "decimal") && v.as_f64().is_none() && v.as_str().and_then(|s| s.parse::<f64>().ok()).is_none() {
+                            return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Validation Error", "message": format!("Parameter '{pname}' harus berupa angka.") }))).into_response();
+                        }
+                        if let Some(pat) = def["regex"].as_str().filter(|s| !s.is_empty()) {
+                            if let Ok(re) = Regex::new(pat) {
+                                let s = match v { Value::String(x) => x.clone(), other => other.to_string() };
+                                if !re.is_match(&s) {
+                                    return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Validation Error", "message": format!("Parameter '{pname}' tidak sesuai format.") }))).into_response();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 2. Process Base64 File Upload + S3 Target if enabled
     let mut upload_meta: Option<Value> = None;
     if ep.enable_file_upload {

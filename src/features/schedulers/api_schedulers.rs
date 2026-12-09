@@ -640,7 +640,7 @@ pub async fn execute_api_scheduler_and_save(
                 esc(&cfg.name),
                 grp_suffix,
                 esc(&cfg.method),
-                esc(&cfg.target_url),
+                esc(&cfg.url),
                 tgt_line,
                 kode_line,
                 now_wib,

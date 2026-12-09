@@ -8,7 +8,6 @@ use uuid::Uuid;
 use super::sender::*;
 use crate::features::AppState;
 use crate::infra::db_drivers;
-use crate::workers::enqueue_telegram_task;
 
 
 #[derive(Deserialize)]
@@ -140,10 +139,56 @@ async fn execute_external_send_core(state: &AppState, body: &Value) -> impl Into
     if !(upper.starts_with("SELECT") || upper.starts_with("WITH")) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Only SELECT/WITH queries are allowed" }))).into_response();
     }
-    let cid = if let Ok(Some(r)) = sqlx::query("SELECT id FROM connections WHERE id=$1 OR LOWER(name)=LOWER($1) LIMIT 1").bind(db_ref).fetch_optional(&state.pg).await {
+    let blocked_re = regex::Regex::new(r"(?i)\b(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|GRANT|REVOKE|CREATE)\b").unwrap();
+    if blocked_re.is_match(&sql) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Modification SQL keywords are not allowed" }))).into_response();
+    }
+    if let Some(fobj) = body["filters"].as_object() {
+        let mut conds = Vec::new();
+        for (k, v) in fobj {
+            let clean_k: String = k.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
+            if clean_k.is_empty() { continue; }
+            if v.is_null() {
+                conds.push(format!("{clean_k} IS NULL"));
+            } else {
+                conds.push(format!("{clean_k} = {}", db_drivers::value_to_sql_literal(v)));
+            }
+        }
+        if !conds.is_empty() {
+            let trimmed = sql.trim_end_matches(';').trim();
+            sql = format!("SELECT * FROM ({trimmed}) _ext_f WHERE {}", conds.join(" AND "));
+        }
+    }
+    let cid = if let Ok(Some(r)) = sqlx::query(
+        "SELECT id FROM connections WHERE id=$1 OR LOWER(name)=LOWER($1) OR LOWER(database_name)=LOWER($1) OR LOWER(name) LIKE '%' || LOWER($1) || '%' LIMIT 1",
+    )
+    .bind(db_ref)
+    .fetch_optional(&state.pg)
+    .await
+    {
         r.try_get::<String, _>("id").unwrap_or_else(|_| db_ref.to_string())
     } else {
         db_ref.to_string()
+    };
+    let resolved_bot = if !bot_ref.is_empty() {
+        if let Ok(Some(r)) = sqlx::query(
+            "SELECT id FROM telegram_bot_configs WHERE id=$1 OR LOWER(name)=LOWER($1) OR LOWER(COALESCE(bot_username,''))=LOWER($1) OR LOWER(name) LIKE '%' || LOWER($1) || '%' LIMIT 1",
+        )
+        .bind(bot_ref)
+        .fetch_optional(&state.pg)
+        .await
+        {
+            r.try_get::<String, _>("id").unwrap_or_else(|_| bot_ref.to_string())
+        } else {
+            bot_ref.to_string()
+        }
+    } else {
+        sqlx::query_scalar::<_, String>("SELECT id FROM telegram_bot_configs WHERE is_active = TRUE LIMIT 1")
+            .fetch_optional(&state.pg)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     };
 
     let mut masters = Vec::new();
@@ -159,11 +204,16 @@ async fn execute_external_send_core(state: &AppState, body: &Value) -> impl Into
         }
     }
 
+    let default_tpl = body["message_column"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(|col| format!("{{{{{col}}}}}"))
+        .unwrap_or_else(|| "{{pesan}}".to_string());
     let req = SendExecutionRequest {
-        bot_id: bot_ref.to_string(),
+        bot_id: resolved_bot,
         connection_id: cid,
         sql_query: sql,
-        template_message: body["template"].as_str().unwrap_or("{{pesan}}").to_string(),
+        template_message: body["template"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string).unwrap_or(default_tpl),
         recipient_mode: mode,
         master_recipient_ids: masters,
         phone_column_name: body["recipient_column"].as_str().or(body["phone_column"].as_str()).unwrap_or("user_hp").to_string(),

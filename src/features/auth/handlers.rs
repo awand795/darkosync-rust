@@ -83,24 +83,51 @@ pub(super) async fn register_customer_impl(state: &AppState, app_id: &str, body:
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    if company_id.is_none() {
-        let cname = body.get("companyName").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if let Some(ref cid) = company_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sch_sync.companies WHERE id = $1 AND app_id = $2")
+            .bind(cid)
+            .bind(&app.id)
+            .fetch_one(&state.pg)
+            .await
+            .unwrap_or(0);
+        if exists == 0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "success": false, "error": "Company ID tidak ditemukan pada aplikasi ini." })),
+            );
+        }
+    } else {
+        let raw_cname = body.get("companyName").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let cname = if raw_cname.is_empty() { name.trim() } else { raw_cname };
         if !cname.is_empty() {
-            let cid = Uuid::new_v4().to_string();
-            let cphone = body.get("companyPhone").and_then(|v| v.as_str()).map(str::trim);
-            let caddr = body.get("companyAddress").and_then(|v| v.as_str()).map(str::trim);
-            let _ = sqlx::query(
-                "INSERT INTO sch_sync.companies (id, app_id, name, phone, email, address) VALUES ($1,$2,$3,$4,$5,$6)",
+            let existing_cid: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM sch_sync.companies WHERE app_id = $1 AND LOWER(name) = LOWER($2) LIMIT 1",
             )
-            .bind(&cid)
             .bind(&app.id)
             .bind(cname)
-            .bind(cphone)
-            .bind(&email)
-            .bind(caddr)
-            .execute(&state.pg)
-            .await;
-            company_id = Some(cid);
+            .fetch_optional(&state.pg)
+            .await
+            .ok()
+            .flatten();
+            if let Some(found_cid) = existing_cid {
+                company_id = Some(found_cid);
+            } else {
+                let cid = Uuid::new_v4().to_string();
+                let cphone = body.get("companyPhone").and_then(|v| v.as_str()).map(str::trim);
+                let caddr = body.get("companyAddress").and_then(|v| v.as_str()).map(str::trim);
+                let _ = sqlx::query(
+                    "INSERT INTO sch_sync.companies (id, app_id, name, phone, email, address) VALUES ($1,$2,$3,$4,$5,$6)",
+                )
+                .bind(&cid)
+                .bind(&app.id)
+                .bind(cname)
+                .bind(cphone)
+                .bind(&email)
+                .bind(caddr)
+                .execute(&state.pg)
+                .await;
+                company_id = Some(cid);
+            }
         }
     }
 

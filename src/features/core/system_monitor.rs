@@ -475,7 +475,7 @@ pub(super) async fn test_system_alert(
     let metrics = collect_system_metrics();
     let (html, md) = evaluate_and_format_system_alert(
         &row.name,
-        row.target_disk.as_deref().unwrap_or(""),
+        &row.target_disk,
         row.disk_threshold_percent as f64,
         row.ram_threshold_percent as f64,
         row.check_disk,

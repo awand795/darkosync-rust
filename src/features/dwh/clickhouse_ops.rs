@@ -38,7 +38,7 @@ pub(super) async fn delete_pipeline_group(
         let tgt_id: String = m.try_get::<Option<String>, _>("target_connection_id").ok().flatten().unwrap_or_default();
         let src_id: String = m.try_get::<Option<String>, _>("source_connection_id").ok().flatten().unwrap_or_default();
 
-        let src_ids_csv: String = row.try_get::<Option<String>, _>("source_connection_ids").ok().flatten().unwrap_or_default();
+        let src_ids_csv: String = m.try_get::<Option<String>, _>("source_connection_ids").ok().flatten().unwrap_or_default();
         let mut affected_src_ids: HashSet<String> = src_ids_csv
             .split(',')
             .map(str::trim)
