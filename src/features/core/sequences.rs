@@ -104,7 +104,10 @@ pub(super) async fn create_sequence(State(state): State<AppState>, Json(body): J
     let desc = body.get("description").and_then(|v| v.as_str()).unwrap_or("");
     let prefix = body.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
     let suffix = body.get("suffix").and_then(|v| v.as_str()).unwrap_or("");
-    let pad = body.get("pad_length").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
+    let pad = body
+        .get("pad_length")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
+        .unwrap_or(3) as i32;
     let reset_type = body
         .get("reset_type")
         .and_then(|v| v.as_str())
@@ -115,8 +118,8 @@ pub(super) async fn create_sequence(State(state): State<AppState>, Json(body): J
 
     match sqlx::query(
         r#"
-        INSERT INTO sch_sync.sequence_registry (seq_key, description, prefix, suffix, pad_length, reset_type, date_format, date_separator)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        INSERT INTO sch_sync.sequence_registry (seq_key, description, prefix, suffix, pad_length, reset_type, date_format, date_separator, last_reset_date)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CURRENT_DATE)
         ON CONFLICT (seq_key) DO UPDATE SET
             description = EXCLUDED.description,
             prefix = EXCLUDED.prefix,

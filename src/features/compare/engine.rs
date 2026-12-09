@@ -293,7 +293,8 @@ pub async fn schema_compare_table(
             (Some(s), Some(t)) => {
                 let is_diff = !s.data_type.eq_ignore_ascii_case(&t.data_type)
                     || s.nullable != t.nullable
-                    || s.is_pk != t.is_pk;
+                    || s.is_pk != t.is_pk
+                    || s.column_size != t.column_size;
                 if is_diff && overall_status == "IDENTICAL" {
                     overall_status = "DIFFERENT";
                 }

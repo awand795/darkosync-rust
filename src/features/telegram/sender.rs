@@ -427,6 +427,7 @@ pub async fn insert_telegram_log(
     log_id
 }
 
+#[allow(dead_code)]
 pub async fn resolve_chat_id_for_phone(pg: &PgPool, bot_id: &str, phone_or_chat: &str) -> Option<(String, String)> {
     let trimmed = phone_or_chat.trim();
     if trimmed.is_empty() {

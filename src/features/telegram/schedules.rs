@@ -102,7 +102,7 @@ pub(super) async fn preview_message(State(state): State<AppState>, Json(body): J
                 Json(json!({
                     "success": true,
                     "rowCount": 0,
-                    "renderedPreview": "",
+                    "renderedPreview": "(Query berhasil dijalankan tetapi menghasilkan 0 baris data)",
                     "sampleRow": {}
                 }))
                 .into_response()

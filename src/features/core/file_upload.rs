@@ -73,6 +73,10 @@ pub(super) async fn file_upload_csv_excel(
     let Some(bytes) = bytes_opt else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "File wajib diupload" })));
     };
+    if description.is_empty() {
+        let ts = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S");
+        description = format!("Uploaded from {orig_name} on {ts}");
+    }
     let lower = orig_name.to_ascii_lowercase();
     let ftype = if lower.ends_with(".csv") { "csv" } else { "excel" };
 
@@ -236,7 +240,7 @@ pub(super) async fn preview_uploaded_table(
                     "totalRows": total_rows,
                     "page": page,
                     "pageSize": page_size,
-                    "totalPages": total_pages.max(1)
+                    "totalPages": if total_rows == 0 { 0 } else { total_pages }
                 })),
             )
         }

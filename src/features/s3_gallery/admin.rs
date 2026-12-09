@@ -444,8 +444,7 @@ async fn download_single(
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
-                HeaderMap::new(),
-                e.into_bytes(),
+                Json(json!({ "error": e })),
             )
                 .into_response()
         }

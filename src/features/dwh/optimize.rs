@@ -285,13 +285,24 @@ pub async fn run_clickhouse_optimize(state: AppState, id: String) {
     }
     let freed = bytes_before.saturating_sub(bytes_after);
     let dur = started.elapsed().as_secs().max(1);
-    let fmt_mb = |b: u64| format!("{:.2} MB", (b as f64) / (1024.0 * 1024.0));
+    let fmt_bytes = |b: u64| -> String {
+        let bf = b as f64;
+        if bf >= 1024.0 * 1024.0 * 1024.0 {
+            format!("{:.2} GiB", bf / (1024.0 * 1024.0 * 1024.0))
+        } else if bf >= 1024.0 * 1024.0 {
+            format!("{:.2} MiB", bf / (1024.0 * 1024.0))
+        } else if bf >= 1024.0 {
+            format!("{:.2} KiB", bf / 1024.0)
+        } else {
+            format!("{b} B")
+        }
+    };
     let mut summary = format!(
         "Optimized {ok_cnt}/{} tables in {db_clean} ({dur}s). Size: {} -> {} (Freed {})",
         tables.len(),
-        fmt_mb(bytes_before),
-        fmt_mb(bytes_after),
-        fmt_mb(freed)
+        fmt_bytes(bytes_before),
+        fmt_bytes(bytes_after),
+        fmt_bytes(freed)
     );
     if !last_err.is_empty() {
         summary.push_str(&format!(" | Last error: {last_err}"));
@@ -312,9 +323,17 @@ pub async fn run_clickhouse_optimize(state: AppState, id: String) {
 }
 
 pub(super) async fn run_optimize_schedule_now(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clickhouse_optimize_schedules WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&state.pg)
+        .await
+        .unwrap_or(0);
+    if exists == 0 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Optimize schedule not found" }))).into_response();
+    }
     if optimize_locks().lock().unwrap().contains(&id) {
-        return Json(json!({ "status": "already_running", "message": "Optimize schedule is already running." }));
+        return Json(json!({ "status": "already_running", "message": "Optimize schedule is already running." })).into_response();
     }
     tokio::spawn(run_clickhouse_optimize(state, id));
-    Json(json!({ "status": "started", "message": "ClickHouse Version Cleanup started in background." }))
+    Json(json!({ "status": "started", "message": "ClickHouse Version Cleanup started in background." })).into_response()
 }

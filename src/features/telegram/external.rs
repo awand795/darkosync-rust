@@ -579,12 +579,15 @@ pub(super) async fn ext_toggle_schedule(State(state): State<AppState>, Path(id):
         return unauth_external();
     }
     let active = body["active"].as_bool().unwrap_or(true);
-    let _ = sqlx::query("UPDATE telegram_schedules SET is_active=$2, updated_at=CURRENT_TIMESTAMP WHERE id=$1")
+    match sqlx::query("UPDATE telegram_schedules SET is_active=$2, updated_at=CURRENT_TIMESTAMP WHERE id=$1")
         .bind(&id)
         .bind(active)
         .execute(&state.pg)
-        .await;
-    Json(json!({ "success": true, "id": id, "active": active, "message": "Schedule toggled" })).into_response()
+        .await
+    {
+        Ok(res) if res.rows_affected() > 0 => Json(json!({ "success": true, "id": id, "active": active, "message": "Schedule toggled" })).into_response(),
+        _ => (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Schedule not found" }))).into_response(),
+    }
 }
 
 pub(super) async fn ext_run_schedule(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap, Query(q): Query<TokenQuery>) -> impl IntoResponse {
@@ -593,6 +596,7 @@ pub(super) async fn ext_run_schedule(State(state): State<AppState>, Path(id): Pa
     }
     match super::schedules::run_telegram_schedule_now(&state, &id).await {
         Ok(log) => Json(json!({ "success": true, "message": "Schedule executed on demand", "log": log })).into_response(),
+        Err(e) if e.to_ascii_lowercase().contains("not found") => (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": e }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": e }))).into_response(),
     }
 }
@@ -601,6 +605,8 @@ pub(super) async fn ext_delete_schedule(State(state): State<AppState>, Path(id):
     if !authenticate_external_token(&state.pg, &headers, q.token.as_deref()).await {
         return unauth_external();
     }
-    let _ = sqlx::query("DELETE FROM telegram_schedules WHERE id = $1").bind(&id).execute(&state.pg).await;
-    Json(json!({ "success": true, "message": "Schedule deleted" })).into_response()
+    match sqlx::query("DELETE FROM telegram_schedules WHERE id = $1").bind(&id).execute(&state.pg).await {
+        Ok(res) if res.rows_affected() > 0 => Json(json!({ "success": true, "message": "Schedule deleted" })).into_response(),
+        _ => (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Schedule not found" }))).into_response(),
+    }
 }

@@ -45,8 +45,8 @@ pub fn export_excel_bytes(out: &CompareOutput, filter_status: &str) -> Result<Ve
         let ws = wb.add_worksheet();
         let _ = ws.set_name(sname);
         let _ = ws.set_freeze_panes(1, 0);
-        ws.write_string_with_format(0, 0, "Row Key", &header_fmt).map_err(|e| format!("{e}"))?;
-        ws.write_string_with_format(0, 1, "Status", &header_fmt).map_err(|e| format!("{e}"))?;
+        ws.write_string_with_format(0, 0, "Status", &header_fmt).map_err(|e| format!("{e}"))?;
+        ws.write_string_with_format(0, 1, "RowKey", &header_fmt).map_err(|e| format!("{e}"))?;
         for (ci, col) in out.columns.iter().enumerate() {
             ws.write_string_with_format(0, (ci + 2) as u16, col, &header_fmt)
                 .map_err(|e| format!("{e}"))?;
@@ -63,11 +63,11 @@ pub fn export_excel_bytes(out: &CompareOutput, filter_status: &str) -> Result<Ve
                 _ => None,
             };
             if let Some(fmt) = row_fmt {
-                ws.write_string_with_format(r_idx, 0, &row.row_key, fmt).map_err(|e| format!("{e}"))?;
-                ws.write_string_with_format(r_idx, 1, &row.status, fmt).map_err(|e| format!("{e}"))?;
+                ws.write_string_with_format(r_idx, 0, &row.status, fmt).map_err(|e| format!("{e}"))?;
+                ws.write_string_with_format(r_idx, 1, &row.row_key, fmt).map_err(|e| format!("{e}"))?;
             } else {
-                ws.write_string(r_idx, 0, &row.row_key).map_err(|e| format!("{e}"))?;
-                ws.write_string(r_idx, 1, &row.status).map_err(|e| format!("{e}"))?;
+                ws.write_string(r_idx, 0, &row.status).map_err(|e| format!("{e}"))?;
+                ws.write_string(r_idx, 1, &row.row_key).map_err(|e| format!("{e}"))?;
             }
             for (ci, col) in out.columns.iter().enumerate() {
                 let text = if let Some(cell) = row.cells.get(col) {
