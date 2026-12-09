@@ -399,17 +399,79 @@ async fn run_compare_internal(
     let mut q_src = engine::build_query_for_compare(&src_spec, table_name, custom_src, &sorts)?;
     let mut q_tgt = engine::build_query_for_compare(&tgt_spec, table_name, custom_tgt, &sorts)?;
 
-    if let Some((limit, offset)) = limit_override {
+    let (src_cols, src_rows, tgt_cols, tgt_rows) = if let Some((limit, offset)) = limit_override {
         q_src = wrap_paginated_query(&src_spec, &q_src, limit, offset);
-        q_tgt = wrap_paginated_query(&tgt_spec, &q_tgt, limit, offset);
-    }
-
-    let (src_res, tgt_res) = tokio::join!(
-        db_drivers::execute_query_rows(&src_spec, &state.ssh, &q_src),
-        db_drivers::execute_query_rows(&tgt_spec, &state.ssh, &q_tgt)
-    );
-    let (src_cols, src_rows) = src_res?;
-    let (tgt_cols, tgt_rows) = tgt_res?;
+        let (sc, sr) = db_drivers::execute_query_rows(&src_spec, &state.ssh, &q_src).await?;
+        let (tc, tr) = if !pks.is_empty() && !sr.is_empty() {
+            let clean_tgt = q_tgt.trim().trim_end_matches(';');
+            let in_q = if pks.len() == 1 {
+                let pk = &pks[0];
+                let vals: Vec<String> = sr
+                    .iter()
+                    .filter_map(|r| {
+                        r.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(pk))
+                            .map(|(_, v)| db_drivers::value_to_sql_literal(v))
+                    })
+                    .collect();
+                if vals.is_empty() {
+                    None
+                } else {
+                    let qpk = match db_drivers::normalized_driver(&tgt_spec.db_type).as_str() {
+                        "mysql" | "mariadb" | "clickhouse" => format!("`{}`", pk.replace('`', "``")),
+                        "sqlserver" => format!("[{}]", pk.replace(']', "]]")),
+                        _ => format!("\"{}\"", pk.replace('"', "\"\"")),
+                    };
+                    Some(format!("SELECT * FROM ({clean_tgt}) _tgt_batch WHERE {qpk} IN ({})", vals.join(", ")))
+                }
+            } else {
+                let conds: Vec<String> = sr
+                    .iter()
+                    .map(|r| {
+                        let parts: Vec<String> = pks
+                            .iter()
+                            .map(|pk| {
+                                let v = r
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(pk))
+                                    .map(|(_, v)| v)
+                                    .unwrap_or(&Value::Null);
+                                let qpk = match db_drivers::normalized_driver(&tgt_spec.db_type).as_str() {
+                                    "mysql" | "mariadb" | "clickhouse" => format!("`{}`", pk.replace('`', "``")),
+                                    "sqlserver" => format!("[{}]", pk.replace(']', "]]")),
+                                    _ => format!("\"{}\"", pk.replace('"', "\"\"")),
+                                };
+                                format!("{qpk} = {}", db_drivers::value_to_sql_literal(v))
+                            })
+                            .collect();
+                        format!("({})", parts.join(" AND "))
+                    })
+                    .collect();
+                if conds.is_empty() {
+                    None
+                } else {
+                    Some(format!("SELECT * FROM ({clean_tgt}) _tgt_batch WHERE {}", conds.join(" OR ")))
+                }
+            };
+            if let Some(tq) = in_q {
+                db_drivers::execute_query_rows(&tgt_spec, &state.ssh, &tq).await?
+            } else {
+                (sc.clone(), Vec::new())
+            }
+        } else {
+            q_tgt = wrap_paginated_query(&tgt_spec, &q_tgt, limit, offset);
+            db_drivers::execute_query_rows(&tgt_spec, &state.ssh, &q_tgt).await?
+        };
+        (sc, sr, tc, tr)
+    } else {
+        let (src_res, tgt_res) = tokio::join!(
+            db_drivers::execute_query_rows(&src_spec, &state.ssh, &q_src),
+            db_drivers::execute_query_rows(&tgt_spec, &state.ssh, &q_tgt)
+        );
+        let (sc, sr) = src_res?;
+        let (tc, tr) = tgt_res?;
+        (sc, sr, tc, tr)
+    };
 
     let out = engine::compare_datasets(
         src_cols,
@@ -610,6 +672,16 @@ async fn data_sync(State(state): State<AppState>, Json(body): Json<Value>) -> im
                         )
                     }
                 };
+            const MAX_SYNC_ROWS: usize = 3000;
+            if stmts.len() > MAX_SYNC_ROWS {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "success": false,
+                        "message": format!("Terlalu banyak baris untuk sync ({} > batas maksimum {}).", stmts.len(), MAX_SYNC_ROWS)
+                    })),
+                );
+            }
             for sql in stmts {
                 if let Err(e) = db_drivers::execute_statement(&tgt_spec, &state.ssh, &sql).await {
                     return (

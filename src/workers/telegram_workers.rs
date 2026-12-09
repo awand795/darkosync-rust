@@ -61,12 +61,24 @@ pub(super) async fn telegram_polling_loop(state: AppState) {
 
                 let extracted_phone = contact_phone.or_else(|| {
                     let clean = text.trim_start_matches("/start").trim();
-                    if clean.starts_with("08") || clean.starts_with("+62") || clean.starts_with("62") {
-                        Some(clean.to_string())
+                    if clean.starts_with("08") || clean.starts_with("+62") || clean.starts_with("62") || clean.starts_with('+') {
+                        let digits: String = clean.chars().filter(|c| c.is_ascii_digit()).collect();
+                        if (9..=15).contains(&digits.len()) {
+                            Some(digits)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
-                });
+                }).map(|raw| {
+                    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if let Some(rest) = digits.strip_prefix("08") {
+                        format!("628{rest}")
+                    } else {
+                        digits
+                    }
+                }).filter(|p| !p.is_empty());
 
                 if let Some(phone) = extracted_phone {
                     let cid_uuid = Uuid::new_v4().to_string();
@@ -91,21 +103,64 @@ pub(super) async fn telegram_polling_loop(state: AppState) {
 
                     let reply = json!({
                         "chat_id": chat_id,
-                        "text": format!("✅ Nomor {phone} berhasil terdaftar untuk notifikasi Darkosync!"),
+                        "text": format!("✅ <b>Registrasi Berhasil!</b>\nNomor <code>{phone}</code> berhasil terdaftar untuk notifikasi Darkosync."),
+                        "parse_mode": "HTML",
                         "reply_markup": { "remove_keyboard": true }
                     });
                     let _ = state.http.post(format!("https://api.telegram.org/bot{bot_token}/sendMessage")).json(&reply).send().await;
                 } else if text.starts_with("/start") {
-                    let reply = json!({
-                        "chat_id": chat_id,
-                        "text": "Halo! Silakan kirim nomor HP Anda atau tekan tombol di bawah untuk registrasi notifikasi.",
-                        "reply_markup": {
-                            "keyboard": [[{ "text": "📱 Bagikan Nomor HP Saya", "request_contact": true }]],
-                            "resize_keyboard": true,
-                            "one_time_keyboard": true
-                        }
-                    });
-                    let _ = state.http.post(format!("https://api.telegram.org/bot{bot_token}/sendMessage")).json(&reply).send().await;
+                    let existing_phone: Option<String> = sqlx::query_scalar(
+                        "SELECT phone_number FROM telegram_contacts WHERE bot_id = $1 AND chat_id = $2 LIMIT 1",
+                    )
+                    .bind(&bot_id)
+                    .bind(&chat_id)
+                    .fetch_optional(&state.pg)
+                    .await
+                    .ok()
+                    .flatten()
+                    .flatten()
+                    .filter(|s: &String| !s.trim().is_empty());
+
+                    if let Some(ep) = existing_phone {
+                        let reply = json!({
+                            "chat_id": chat_id,
+                            "text": format!("✅ <b>Anda Sudah Terdaftar!</b>\nNomor HP terdaftar: <code>{ep}</code>."),
+                            "parse_mode": "HTML"
+                        });
+                        let _ = state.http.post(format!("https://api.telegram.org/bot{bot_token}/sendMessage")).json(&reply).send().await;
+                    } else {
+                        let cid_uuid = Uuid::new_v4().to_string();
+                        let _ = sqlx::query(
+                            r#"
+                            INSERT INTO telegram_contacts (id, bot_id, chat_id, phone_number, first_name, last_name, username, is_active)
+                            VALUES ($1,$2,$3,NULL,$4,$5,$6,TRUE)
+                            ON CONFLICT (bot_id, chat_id) DO UPDATE SET
+                                first_name = EXCLUDED.first_name, last_name = EXCLUDED.last_name,
+                                username = EXCLUDED.username, updated_at = CURRENT_TIMESTAMP
+                            "#,
+                        )
+                        .bind(&cid_uuid)
+                        .bind(&bot_id)
+                        .bind(&chat_id)
+                        .bind(fname)
+                        .bind(lname)
+                        .bind(uname)
+                        .execute(&state.pg)
+                        .await;
+
+                        let reply = json!({
+                            "chat_id": chat_id,
+                            "text": "👋 <b>Halo!</b>\nSilakan kirim nomor HP Anda atau tekan tombol di bawah untuk registrasi notifikasi.",
+                            "parse_mode": "HTML",
+                            "reply_markup": {
+                                "keyboard": [[{ "text": "📱 Bagikan Nomor HP Saya", "request_contact": true }]],
+                                "resize_keyboard": true,
+                                "one_time_keyboard": false,
+                                "is_persistent": true
+                            }
+                        });
+                        let _ = state.http.post(format!("https://api.telegram.org/bot{bot_token}/sendMessage")).json(&reply).send().await;
+                    }
                 }
             }
         }
@@ -132,7 +187,15 @@ pub(super) async fn telegram_watcher_loop(state: AppState) {
                 last_run.insert(wid.clone(), Instant::now());
                 let st = state.clone();
                 tokio::spawn(async move {
-                    let _ = execute_watcher_polling_cycle(&st, &wid, false).await;
+                    if let Err(e) = execute_watcher_polling_cycle(&st, &wid, false).await {
+                        let _ = sqlx::query(
+                            "UPDATE telegram_watchers SET last_status='FAILED', last_message=$2, last_triggered_at=CURRENT_TIMESTAMP WHERE id=$1",
+                        )
+                        .bind(&wid)
+                        .bind(&e)
+                        .execute(&st.pg)
+                        .await;
+                    }
                 });
             }
         }
@@ -179,7 +242,14 @@ async fn run_single_pg_listener(
             return;
         }
         let cid = w.connection_id.as_deref().unwrap_or("");
-        let channel = w.pg_channel_name.as_deref().unwrap_or("").trim().to_string();
+        let channel: String = w
+            .pg_channel_name
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
         if cid.is_empty() || channel.is_empty() {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             continue;
@@ -208,7 +278,30 @@ async fn run_single_pg_listener(
             .execute(&state.pg)
             .await;
 
-        while let Ok(notif) = listener.recv().await {
+        let mut check_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            let notif = tokio::select! {
+                _ = check_tick.tick() => {
+                    let still_active: Option<bool> = sqlx::query_scalar(
+                        "SELECT is_active FROM telegram_watchers WHERE id = $1 AND watcher_type = 'PG_LISTEN_NOTIFY'",
+                    )
+                    .bind(&wid)
+                    .fetch_optional(&state.pg)
+                    .await
+                    .ok()
+                    .flatten();
+                    if still_active != Some(true) {
+                        let _ = listener.unlisten_all().await;
+                        spawned.lock().await.remove(&wid);
+                        return;
+                    }
+                    continue;
+                }
+                res = listener.recv() => match res {
+                    Ok(n) => n,
+                    Err(_) => break,
+                }
+            };
             let payload_str = notif.payload();
             let parsed: Value = serde_json::from_str(payload_str).unwrap_or_else(|_| json!({ "payload": payload_str }));
             let items: Vec<Map<String, Value>> = match parsed {
@@ -229,6 +322,7 @@ async fn run_single_pg_listener(
             let sched_label = format!("[Watcher] {}", w.name);
             let pcol = w.phone_column_name.as_deref().unwrap_or("user_hp");
             let mut sent_total = 0i64;
+            let mut failed_total = 0i64;
             for item in items {
                 let final_rows = if let Some(enrich_sql) = w.sql_query.as_deref().filter(|s| !s.trim().is_empty()) {
                     let p: HashMap<String, Value> = item.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -245,6 +339,7 @@ async fn run_single_pg_listener(
                     let targets = resolve_recipient_targets(&state.pg, &w.bot_id, &w.recipient_mode, &masters, row_map, pcol, idx).await;
                     for t in targets {
                         let Some(target_cid) = t.chat_id else {
+                            failed_total += 1;
                             let err_msg = t.error.unwrap_or_else(|| "Belum klik START pada bot Telegram ini".into());
                             insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, "PG_LISTEN_NOTIFY", 1, 0, 1, "GAGAL", &err_msg, &t.name, &t.phone, &msg).await;
                             continue;
@@ -274,6 +369,7 @@ async fn run_single_pg_listener(
                                     insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, "PG_LISTEN_NOTIFY", 1, 1, 0, "BERHASIL", &det, &t.name, &t.phone, &msg).await;
                                 }
                                 SendOutcome::RetryableFailure(e) | SendOutcome::PermanentFailure(e) => {
+                                    failed_total += 1;
                                     insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, "PG_LISTEN_NOTIFY", 1, 0, 1, "GAGAL", &e, &t.name, &t.phone, &msg).await;
                                 }
                             }
@@ -281,10 +377,23 @@ async fn run_single_pg_listener(
                     }
                 }
             }
-            if sent_total > 0 {
+            if sent_total > 0 || failed_total > 0 {
+                let st_label = if sent_total > 0 && failed_total == 0 {
+                    "SUCCESS"
+                } else if sent_total > 0 {
+                    "PARTIAL"
+                } else {
+                    "FAILED"
+                };
                 let _ = sqlx::query(
-                    "UPDATE telegram_watchers SET total_sent_count=COALESCE(total_sent_count,0)+$2, last_triggered_at=CURRENT_TIMESTAMP, last_status='SUCCESS' WHERE id=$1",
-                ).bind(&wid).bind(sent_total).execute(&state.pg).await;
+                    "UPDATE telegram_watchers SET total_sent_count=COALESCE(total_sent_count,0)+$2, last_triggered_at=CURRENT_TIMESTAMP, last_status=$3, last_message=$4 WHERE id=$1",
+                )
+                .bind(&wid)
+                .bind(sent_total)
+                .bind(st_label)
+                .bind(format!("Sent {sent_total}, failed {failed_total}"))
+                .execute(&state.pg)
+                .await;
             }
         }
         let _ = sqlx::query("UPDATE telegram_watchers SET last_status='RETRYING', last_message='Listener disconnected, reconnecting' WHERE id=$1")

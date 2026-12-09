@@ -477,10 +477,18 @@ pub async fn execute_compare_job(state: AppState, schedule_id: String) {
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                 .unwrap_or_else(|| parse_str_array(sched.exclude_columns.as_deref()));
 
-            match (
+            let mut res_pair = (
                 db_drivers::execute_query_rows(&src_spec, &state.ssh, &q_src).await,
                 db_drivers::execute_query_rows(&tgt_spec, &state.ssh, &q_tgt).await,
-            ) {
+            );
+            if res_pair.0.is_err() || res_pair.1.is_err() {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                res_pair = (
+                    db_drivers::execute_query_rows(&src_spec, &state.ssh, &q_src).await,
+                    db_drivers::execute_query_rows(&tgt_spec, &state.ssh, &q_tgt).await,
+                );
+            }
+            match res_pair {
                 (Ok((sc, sr)), Ok((tc, tr))) => {
                     let out = compare_engine::compare_datasets(sc, sr, tc, tr, &pks, &excl, false);
                     total_match += out.match_count as i32;
@@ -556,7 +564,7 @@ pub async fn execute_compare_job(state: AppState, schedule_id: String) {
                     esc(&err.chars().take(800).collect::<String>())
                 )
             } else {
-                let has_table_err = details_arr.iter().any(|td| td.get("error").is_some());
+                let has_table_err = details.iter().any(|td| td.get("error").is_some());
                 let (title, status_txt) = if has_table_err {
                     ("<b>❌ Job Finished with Errors!</b>", "❌ ERROR")
                 } else if has_diff {
@@ -565,8 +573,8 @@ pub async fn execute_compare_job(state: AppState, schedule_id: String) {
                     ("<b>✅ All Data Match!</b>", "✅ MATCH")
                 };
                 let mut breakdown = String::new();
-                for td in details_arr.iter().take(20) {
-                    let tname = td["table"].as_str().unwrap_or("-");
+                for td in details.iter().take(20) {
+                    let tname = td["tableName"].as_str().or_else(|| td["table"].as_str()).unwrap_or("-");
                     if let Some(e) = td.get("error").and_then(|v| v.as_str()) {
                         breakdown.push_str(&format!("  ❌ <i>{}</i>: ERROR - {}\n", esc(tname), esc(e)));
                     } else {
@@ -581,15 +589,16 @@ pub async fn execute_compare_job(state: AppState, schedule_id: String) {
                         }
                     }
                 }
-                if details_arr.len() > 20 {
-                    breakdown.push_str(&format!("  ... and {} more table(s)\n", details_arr.len() - 20));
+                if details.len() > 20 {
+                    breakdown.push_str(&format!("  ... and {} more table(s)\n", details.len() - 20));
                 }
                 let mut msg = format!(
                     "{title}\n\n<b>Job:</b> <i>{}</i>\n<b>Run Time:</b> {now_wib}\n<b>Status:</b> {status_txt}\n\n<b>📊 Total Summary:</b>\n  ✅ Match: {total_match}\n  🔴 Different: {total_diff}\n  🔵 Source Only: {total_src_only}\n  🟡 Target Only: {total_tgt_only}\n\n<b>📋 Per-Table Breakdown:</b>\n{breakdown}━━━━━━━━━━━━━━━━━━━\n<i>Check the Dashboard for full details.</i>",
                     esc(&sched.name)
                 );
-                if msg.len() > 3900 {
-                    msg = format!("{}...\n<i>(Truncated, check Dashboard)</i>", &msg[..3850]);
+                if msg.chars().count() > 3900 {
+                    let cut: String = msg.chars().take(3850).collect();
+                    msg = format!("{cut}...\n<i>(Truncated, check Dashboard)</i>");
                 }
                 msg
             };

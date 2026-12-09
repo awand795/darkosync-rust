@@ -493,11 +493,11 @@ pub fn bundle_payload_as_rows(raw: &str) -> Vec<Value> {
             }
         }
         return match parsed {
-            Value::Array(arr) => if arr.is_empty() { vec![json!({"raw": trimmed})] } else { arr },
-            other => vec![other],
+            Value::Array(arr) => vec![Value::Array(arr)],
+            other => vec![Value::Array(vec![other])],
         };
     }
-    vec![json!({ "raw": trimmed })]
+    vec![json!([{ "raw": trimmed }])]
 }
 
 pub async fn ingest_rows_to_target(

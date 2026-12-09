@@ -22,15 +22,35 @@ pub fn html_to_discord_md(html: &str) -> String {
         .replace("</i>", "*")
         .replace("<em>", "*")
         .replace("</em>", "*")
+        .replace("<u>", "__")
+        .replace("</u>", "__")
+        .replace("<s>", "~~")
+        .replace("</s>", "~~")
+        .replace("<strike>", "~~")
+        .replace("</strike>", "~~")
+        .replace("<del>", "~~")
+        .replace("</del>", "~~")
         .replace("<code>", "`")
         .replace("</code>", "`")
         .replace("<pre>", "```\n")
         .replace("</pre>", "\n```")
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("</p>", "\n")
+        .replace("<p>", "")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
         .replace("&amp;", "&");
-    if s.len() > 1900 {
-        s = format!("{}...\n*(truncated)*", &s[..1850]);
+    if s.chars().count() > 1900 {
+        let mut cut: String = s.chars().take(1850).collect();
+        let fence_count = cut.matches("```").count();
+        if fence_count % 2 == 1 {
+            cut.push_str("\n```");
+        }
+        s = format!("{cut}...\n*(truncated)*");
     }
     s
 }
@@ -85,10 +105,14 @@ pub async fn send_notification_to_channels(
         } else if ctype.eq_ignore_ascii_case("DISCORD") {
             let webhook: String = row.try_get::<Option<String>, _>("webhook_url").ok().flatten().unwrap_or_default();
             if !webhook.is_empty() {
-                let text = if md_msg.len() > 1950 {
-                    &md_msg[..1950]
+                let text: String = if md_msg.chars().count() > 1950 {
+                    let mut cut: String = md_msg.chars().take(1900).collect();
+                    if cut.matches("```").count() % 2 == 1 {
+                        cut.push_str("\n```");
+                    }
+                    format!("{cut}...")
                 } else {
-                    md_msg
+                    md_msg.to_string()
                 };
                 let res = http
                     .post(&webhook)

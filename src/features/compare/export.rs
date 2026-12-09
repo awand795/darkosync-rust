@@ -210,6 +210,14 @@ fn build_multipage_landscape_pdf(lines: &[String]) -> Vec<u8> {
     pdf
 }
 
+fn quote_col(db_type: &str, col: &str) -> String {
+    match db_drivers::normalized_driver(db_type).as_str() {
+        "mysql" | "mariadb" | "clickhouse" => format!("`{}`", col.replace('`', "``")),
+        "sqlserver" => format!("[{}]", col.replace(']', "]]")),
+        _ => format!("\"{}\"", col.replace('"', "\"\"")),
+    }
+}
+
 pub fn build_sync_statements(
     tgt_spec: &TargetConnSpec,
     table_name: &str,
@@ -227,7 +235,12 @@ pub fn build_sync_statements(
     for row in &out.rows {
         match row.status.as_str() {
             "SOURCE_ONLY" => {
-                let cols_str = out.columns.join(", ");
+                let cols_str = out
+                    .columns
+                    .iter()
+                    .map(|c| quote_col(&tgt_spec.db_type, c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let vals_str = out
                     .columns
                     .iter()
@@ -247,7 +260,7 @@ pub fn build_sync_statements(
                     .filter(|c| !pk_set.contains(&c.to_ascii_lowercase()))
                     .map(|c| {
                         let sv = row.cells.get(c).and_then(|v| v.get("sourceValue")).unwrap_or(&Value::Null);
-                        format!("{c} = {}", db_drivers::value_to_sql_literal(sv))
+                        format!("{} = {}", quote_col(&tgt_spec.db_type, c), db_drivers::value_to_sql_literal(sv))
                     })
                     .collect();
                 if sets.is_empty() {
@@ -262,7 +275,7 @@ pub fn build_sync_statements(
                             .find(|(k, _)| k.eq_ignore_ascii_case(pk))
                             .and_then(|(_, v)| v.get("sourceValue"))
                             .unwrap_or(&Value::Null);
-                        format!("{pk} = {}", db_drivers::value_to_sql_literal(sv))
+                        format!("{} = {}", quote_col(&tgt_spec.db_type, pk), db_drivers::value_to_sql_literal(sv))
                     })
                     .collect();
                 stmts.push(format!("UPDATE {qualified} SET {} WHERE {}", sets.join(", "), wheres.join(" AND ")));
@@ -278,7 +291,7 @@ pub fn build_sync_statements(
                             .find(|(k, _)| k.eq_ignore_ascii_case(pk))
                             .and_then(|(_, v)| v.get("targetValue"))
                             .unwrap_or(&Value::Null);
-                        format!("{pk} = {}", db_drivers::value_to_sql_literal(tv))
+                        format!("{} = {}", quote_col(&tgt_spec.db_type, pk), db_drivers::value_to_sql_literal(tv))
                     })
                     .collect();
                 stmts.push(format!("DELETE FROM {qualified} WHERE {}", wheres.join(" AND ")));

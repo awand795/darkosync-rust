@@ -455,14 +455,37 @@ pub(super) async fn execute_endpoint_pipeline(
         let mut clauses = Vec::new();
         if let Some(Value::Array(arr)) = all_params.remove("filters") {
             let ident_re = Regex::new(r"^[a-zA-Z_][a-zA-Z0-9_.]*$").unwrap();
+            const ALLOWED_OPS: &[&str] = &[
+                "=", "!=", "<>", ">", "<", ">=", "<=",
+                "LIKE", "ILIKE", "NOT LIKE", "NOT ILIKE",
+                "IN", "NOT IN", "IS NULL", "IS NOT NULL",
+            ];
             for (idx, f) in arr.into_iter().enumerate() {
                 let field = f.get("field").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
                 let op = f.get("op").and_then(|v| v.as_str()).unwrap_or("=").trim().to_ascii_uppercase();
-                if !ident_re.is_match(&field) {
+                if !ident_re.is_match(&field) || !ALLOWED_OPS.contains(&op.as_str()) {
                     continue;
                 }
                 if op == "IS NULL" || op == "IS NOT NULL" {
                     clauses.push(format!("{field} {op}"));
+                } else if op == "IN" || op == "NOT IN" {
+                    if let Some(Value::Array(vals)) = f.get("value") {
+                        if vals.is_empty() {
+                            clauses.push(if op == "IN" { "1=0".to_string() } else { "1=1".to_string() });
+                        } else {
+                            let mut placeholders = Vec::with_capacity(vals.len());
+                            for (vi, vv) in vals.iter().enumerate() {
+                                let pname = format!("f_{}_{}_{}", field.replace('.', "_"), idx, vi);
+                                all_params.insert(pname.clone(), vv.clone());
+                                placeholders.push(format!(":{pname}"));
+                            }
+                            clauses.push(format!("{field} {op} ({})", placeholders.join(", ")));
+                        }
+                    } else if let Some(val) = f.get("value") {
+                        let pname = format!("f_{}_{}", field.replace('.', "_"), idx);
+                        all_params.insert(pname.clone(), val.clone());
+                        clauses.push(format!("{field} {op} (:{pname})"));
+                    }
                 } else if let Some(val) = f.get("value") {
                     let pname = format!("f_{}_{}", field.replace('.', "_"), idx);
                     all_params.insert(pname.clone(), val.clone());
@@ -533,7 +556,7 @@ pub(super) async fn execute_endpoint_pipeline(
     if ep.auth_action.eq_ignore_ascii_case("RESEND_VERIFICATION") {
         return crate::features::auth::resend_verification_post(
             State(state.clone()),
-            Json(json!({ "email": all_params.get("email").cloned().unwrap_or(Value::Null), "endpointId": ep.id })),
+            Json(json!({ "email": all_params.get("email").cloned().unwrap_or(Value::Null), "endpoint_id": ep.id, "endpointId": ep.id })),
         ).await.into_response();
     }
 
@@ -696,7 +719,33 @@ pub(super) async fn execute_endpoint_pipeline(
     if is_mutation {
         let mut total_affected = 0u64;
         let mut returned_rows: Vec<Value> = Vec::new();
-        for stmt in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut stmts: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut in_single_quote = false;
+        let mut chars = sql.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                cur.push(ch);
+                if in_single_quote && chars.peek() == Some(&'\'') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_single_quote = !in_single_quote;
+                }
+            } else if ch == ';' && !in_single_quote {
+                let s = cur.trim().to_string();
+                if !s.is_empty() {
+                    stmts.push(s);
+                }
+                cur.clear();
+            } else {
+                cur.push(ch);
+            }
+        }
+        let tail = cur.trim().to_string();
+        if !tail.is_empty() {
+            stmts.push(tail);
+        }
+        for stmt in &stmts {
             match db_drivers::execute_named_sql(&spec, &state.ssh, stmt, &all_params, true).await {
                 Ok(r) => {
                     total_affected += r.rows_affected;

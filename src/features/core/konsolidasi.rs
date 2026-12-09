@@ -267,7 +267,7 @@ pub(super) async fn konsolidasi_dispatch(
                 Ok(out_str) => {
                     let parsed: Value = serde_json::from_str(&out_str).unwrap_or(json!({}));
                     if parsed["STATUS"].as_str().unwrap_or("").eq_ignore_ascii_case("Y") {
-                        return (StatusCode::OK, Json(json!({ "STATUS": "Y", "RESULT": "SUKSES MENGUBAH DATA DATA" })));
+                        return (StatusCode::OK, Json(json!({ "STATUS": "Y", "RESULT": "SUKSES MENGUBAH DATA" })));
                     }
                     (StatusCode::BAD_REQUEST, Json(json!({ "STATUS": "N", "RESULT": "GAGAL MENGUBAH DATA" })))
                 }

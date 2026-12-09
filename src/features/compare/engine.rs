@@ -53,7 +53,11 @@ pub fn norm_scalar(v: &Value) -> String {
         Value::Null => "".to_string(),
         Value::String(s) => s.trim().to_string(),
         Value::Number(n) => {
-            if let Some(f) = n.as_f64() {
+            if let Some(i) = n.as_i64() {
+                i.to_string()
+            } else if let Some(u) = n.as_u64() {
+                u.to_string()
+            } else if let Some(f) = n.as_f64() {
                 if (f.fract()).abs() < 1e-9 && f.abs() < 9e15 {
                     format!("{}", f as i64)
                 } else {

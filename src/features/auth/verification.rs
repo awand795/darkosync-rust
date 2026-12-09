@@ -202,26 +202,40 @@ pub async fn forgot_password(
         );
     }
 
-    let (spec, _tbl, _pcol) = match resolve_otp_target_spec(&state, q.endpoint_id.as_deref()).await {
+    let (spec, tbl, _pcol) = match resolve_otp_target_spec(&state, q.endpoint_id.as_deref()).await {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "success": false, "message": e }))),
     };
 
+    let safe_email = email.replace('\'', "''");
+    if let Ok((_, urows)) = db_drivers::execute_query_rows(
+        &spec,
+        &state.ssh,
+        &format!("SELECT email FROM {tbl} WHERE LOWER(email) = LOWER('{safe_email}') LIMIT 1"),
+    )
+    .await
+    {
+        if urows.is_empty() {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "success": false, "message": "Email tidak ditemukan." })),
+            );
+        }
+    }
+
     let code: u32 = rand::thread_rng().gen_range(100000..=999999);
     let otp = code.to_string();
     let exp = (Utc::now() + ChronoDuration::minutes(15)).format("%Y-%m-%d %H:%M:%S").to_string();
-    let safe_email = email.replace('\'', "''");
     let _ = db_drivers::execute_statement(
         &spec,
         &state.ssh,
         &format!("UPDATE sch_fleet.password_reset_otp SET is_used = TRUE WHERE LOWER(email) = LOWER('{safe_email}') AND is_used = FALSE"),
     )
     .await;
-    let id = Uuid::new_v4().to_string();
     if let Err(e) = db_drivers::execute_statement(
         &spec,
         &state.ssh,
-        &format!("INSERT INTO sch_fleet.password_reset_otp (id, email, otp_code, expires_at, is_used, created_at) VALUES ('{id}', '{safe_email}', '{otp}', '{exp}', FALSE, NOW())"),
+        &format!("INSERT INTO sch_fleet.password_reset_otp (email, otp_code, expires_at, is_used, created_at) VALUES ('{safe_email}', '{otp}', '{exp}', FALSE, NOW())"),
     )
     .await
     {
@@ -320,9 +334,8 @@ pub async fn reset_password(
     let otp_id = match db_drivers::execute_query_rows(&spec, &state.ssh, &check_sql).await {
         Ok((_, rows)) if !rows.is_empty() => rows[0]
             .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+            .map(db_drivers::json_scalar_to_string)
+            .unwrap_or_default(),
         Ok(_) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -341,15 +354,24 @@ pub async fn reset_password(
         "UPDATE {tbl} SET {pcol} = '{}' WHERE LOWER(email) = LOWER('{safe_email}')",
         hashed.replace('\'', "''")
     );
-    if let Err(e) = db_drivers::execute_statement(&spec, &state.ssh, &upd_sql).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "success": false, "message": e })));
+    match db_drivers::execute_statement(&spec, &state.ssh, &upd_sql).await {
+        Ok(0) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "success": false, "message": "User dengan email tersebut tidak ditemukan." })),
+            );
+        }
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "success": false, "message": e }))),
+        Ok(_) => {}
     }
-    let _ = db_drivers::execute_statement(
-        &spec,
-        &state.ssh,
-        &format!("UPDATE sch_fleet.password_reset_otp SET is_used = TRUE WHERE id = '{otp_id}'"),
-    )
-    .await;
+    if !otp_id.is_empty() {
+        let mark_sql = if otp_id.chars().all(|c| c.is_ascii_digit()) {
+            format!("UPDATE sch_fleet.password_reset_otp SET is_used = TRUE WHERE id = {otp_id}")
+        } else {
+            format!("UPDATE sch_fleet.password_reset_otp SET is_used = TRUE WHERE id = '{}'", otp_id.replace('\'', "''"))
+        };
+        let _ = db_drivers::execute_statement(&spec, &state.ssh, &mark_sql).await;
+    }
 
     (
         StatusCode::OK,

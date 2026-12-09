@@ -184,38 +184,54 @@ pub async fn execute_watcher_polling_cycle(state: &AppState, id: &str, manual: b
     let Some(cid) = w.connection_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Err("Watcher connectionId missing".into());
     };
-    let Some(sql) = w.sql_query.as_deref().filter(|s| !s.trim().is_empty()) else {
+    let Some(raw_sql) = w.sql_query.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Err("Watcher sqlQuery missing".into());
     };
-    let wm_col = w.watermark_column.as_deref().unwrap_or("id");
+    let sql = raw_sql.trim().trim_end_matches(';').trim();
+    let wm_col = w.watermark_column.as_deref().unwrap_or("").trim();
     let spec = db_drivers::load_conn_spec_by_id(&state.pg, cid).await?;
 
-    if !manual && w.last_watermark.as_deref().unwrap_or("").trim().is_empty() {
+    if !manual && !wm_col.is_empty() && w.last_watermark.as_deref().unwrap_or("").trim().is_empty() {
         let init_sql = format!("SELECT MAX(_w.{wm_col}) AS max_wm FROM ({sql}) _w");
         if let Ok((_, rows)) = db_drivers::execute_query_rows(&spec, &state.ssh, &init_sql).await {
-            if let Some(first) = rows.first() {
-                let wm = first.values().next().map(db_drivers::json_scalar_to_string).unwrap_or_else(|| "0".into());
-                let _ = sqlx::query("UPDATE telegram_watchers SET last_watermark=$2, last_status='INIT', last_triggered_at=CURRENT_TIMESTAMP WHERE id=$1")
-                    .bind(id)
-                    .bind(&wm)
-                    .execute(&state.pg)
-                    .await;
-            }
+            let wm = rows
+                .first()
+                .and_then(|first| first.values().next())
+                .map(db_drivers::json_scalar_to_string)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "0".into());
+            let _ = sqlx::query("UPDATE telegram_watchers SET last_watermark=$2, last_status='INIT', last_triggered_at=CURRENT_TIMESTAMP WHERE id=$1")
+                .bind(id)
+                .bind(&wm)
+                .execute(&state.pg)
+                .await;
         }
         return Ok(json!({ "success": true, "rowsProcessed": 0, "messagesSent": 0, "messagesFailed": 0 }));
     }
 
-    let query_sql = if let Some(wm) = w.last_watermark.as_deref().filter(|s| !s.trim().is_empty()) {
-        if wm.chars().all(|c| c.is_ascii_digit()) {
-            format!("SELECT * FROM ({sql}) _w WHERE _w.{wm_col} > {wm} ORDER BY _w.{wm_col} ASC LIMIT 100")
+    let rows = if sql.contains(":last_watermark") {
+        let mut p = std::collections::HashMap::new();
+        let wm_val = w.last_watermark.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("0");
+        if let Ok(n) = wm_val.parse::<i64>() {
+            p.insert("last_watermark".to_string(), json!(n));
         } else {
-            format!("SELECT * FROM ({sql}) _w WHERE _w.{wm_col} > '{}' ORDER BY _w.{wm_col} ASC LIMIT 100", wm.replace('\'', "''"))
+            p.insert("last_watermark".to_string(), json!(wm_val));
         }
+        db_drivers::execute_named_sql(&spec, &state.ssh, sql, &p, false).await?.rows
+    } else if wm_col.is_empty() {
+        db_drivers::execute_query_rows(&spec, &state.ssh, sql).await?.1
     } else {
-        format!("SELECT * FROM ({sql}) _w ORDER BY _w.{wm_col} ASC LIMIT 100")
+        let query_sql = if let Some(wm) = w.last_watermark.as_deref().filter(|s| !s.trim().is_empty()) {
+            if wm.chars().all(|c| c.is_ascii_digit()) {
+                format!("SELECT * FROM ({sql}) _w WHERE _w.{wm_col} > {wm} ORDER BY _w.{wm_col} ASC LIMIT 100")
+            } else {
+                format!("SELECT * FROM ({sql}) _w WHERE _w.{wm_col} > '{}' ORDER BY _w.{wm_col} ASC LIMIT 100", wm.replace('\'', "''"))
+            }
+        } else {
+            format!("SELECT * FROM ({sql}) _w ORDER BY _w.{wm_col} ASC LIMIT 100")
+        };
+        db_drivers::execute_query_rows(&spec, &state.ssh, &query_sql).await?.1
     };
-
-    let (_, rows) = db_drivers::execute_query_rows(&spec, &state.ssh, &query_sql).await?;
     if rows.is_empty() {
         return Ok(json!({ "success": true, "rowsProcessed": 0, "messagesSent": 0, "messagesFailed": 0 }));
     }
@@ -247,11 +263,17 @@ pub async fn execute_watcher_polling_cycle(state: &AppState, id: &str, manual: b
     let pcol = w.phone_column_name.as_deref().unwrap_or("user_hp");
 
     for (idx, row_map) in rows.iter().enumerate() {
-        if let Some(v) = row_map.iter().find(|(k, _)| k.eq_ignore_ascii_case(wm_col)).map(|(_, v)| v) {
-            new_wm = Some(db_drivers::json_scalar_to_string(v));
+        if !wm_col.is_empty() {
+            if let Some(v) = row_map.iter().find(|(k, _)| k.eq_ignore_ascii_case(wm_col)).map(|(_, v)| v) {
+                let s = db_drivers::json_scalar_to_string(v);
+                if !s.trim().is_empty() {
+                    new_wm = Some(s);
+                }
+            }
         }
         let msg = render_telegram_template(&w.template_message, row_map);
         let targets = resolve_recipient_targets(&state.pg, &w.bot_id, &w.recipient_mode, &masters, row_map, pcol, idx).await;
+        let mut row_sent_any = false;
         for t in targets {
             let Some(cid) = t.chat_id else {
                 let err_msg = t.error.unwrap_or_else(|| "Belum klik START pada bot Telegram ini".into());
@@ -276,10 +298,12 @@ pub async fn execute_watcher_polling_cycle(state: &AppState, id: &str, manual: b
             });
             if enqueue_telegram_task(&state.redis, &task).await {
                 sent += 1;
+                row_sent_any = true;
             } else {
                 match send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, &bot_token, &cid, &msg, 3).await {
                     SendOutcome::Success => {
                         sent += 1;
+                        row_sent_any = true;
                         let det = format!("Terkirim ke Telegram (chat_id: {cid})");
                         insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 1, 0, "BERHASIL", &det, &t.name, &t.phone, &msg).await;
                     }
@@ -290,19 +314,31 @@ pub async fn execute_watcher_polling_cycle(state: &AppState, id: &str, manual: b
                 }
             }
         }
-        if let Some(fsql) = w.flag_update_sql.as_deref().filter(|s| !s.trim().is_empty()) {
-            let p: std::collections::HashMap<String, Value> = row_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            let _ = db_drivers::execute_named_sql(&spec, &state.ssh, fsql, &p, true).await;
+        if row_sent_any {
+            if let Some(fsql) = w.flag_update_sql.as_deref().filter(|s| !s.trim().is_empty()) {
+                let p: std::collections::HashMap<String, Value> = row_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let _ = db_drivers::execute_named_sql(&spec, &state.ssh, fsql, &p, true).await;
+            }
         }
     }
 
+    let final_status = if sent > 0 && failed == 0 {
+        "SUCCESS"
+    } else if sent > 0 && failed > 0 {
+        "PARTIAL"
+    } else if failed > 0 {
+        "FAILED"
+    } else {
+        "SUCCESS"
+    };
     let _ = sqlx::query(
-        "UPDATE telegram_watchers SET last_watermark=$2, total_sent_count=COALESCE(total_sent_count,0)+$3, last_triggered_at=CURRENT_TIMESTAMP, last_status='SUCCESS', last_message=$4 WHERE id=$1",
+        "UPDATE telegram_watchers SET last_watermark=$2, total_sent_count=COALESCE(total_sent_count,0)+$3, last_triggered_at=CURRENT_TIMESTAMP, last_status=$4, last_message=$5 WHERE id=$1",
     )
     .bind(id)
     .bind(&new_wm)
     .bind(sent as i64)
-    .bind(format!("Processed {} row(s), sent {sent}", rows.len()))
+    .bind(final_status)
+    .bind(format!("Processed {} row(s), sent {sent}, failed {failed}", rows.len()))
     .execute(&state.pg)
     .await;
 

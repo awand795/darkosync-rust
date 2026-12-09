@@ -359,8 +359,12 @@ pub async fn list_columns(
             json!({
                 "name": c.name,
                 "type": c.data_type,
+                "size": c.column_size,
                 "nullable": c.nullable,
-                "primaryKey": c.is_pk
+                "defaultValue": Value::Null,
+                "isPk": c.is_pk,
+                "primaryKey": c.is_pk,
+                "isFk": false
             })
         })
         .collect())
@@ -682,9 +686,10 @@ pub async fn list_indexes(
                 .into_iter()
                 .map(|r| {
                     json!({
-                        "indexName": r.get::<&str, _>(0).unwrap_or_default(),
+                        "name": r.get::<&str, _>(0).unwrap_or_default(),
                         "columnName": r.get::<&str, _>(1).unwrap_or_default(),
-                        "nonUnique": r.get::<bool, _>(2).unwrap_or(true)
+                        "nonUnique": r.get::<bool, _>(2).unwrap_or(true),
+                        "type": "INDEX"
                     })
                 })
                 .collect())
@@ -888,7 +893,9 @@ pub async fn get_table_stats(
             .fetch_one(&pool)
             .await
             {
-                if let Ok(v) = r.try_get::<String, _>("total_sz") { stats.push(json!({ "name": "total_size", "value": v })); }
+                if let Ok(v) = r.try_get::<String, _>("total_sz") {
+                    stats.push(json!({ "name": "total_size_on_disk", "value": v }));
+                }
                 if let Ok(v) = r.try_get::<String, _>("data_sz") { stats.push(json!({ "name": "data_size", "value": v })); }
                 if let Ok(v) = r.try_get::<String, _>("idx_sz") { stats.push(json!({ "name": "index_size", "value": v })); }
             }

@@ -7,6 +7,8 @@ use std::collections::HashSet;
 use uuid::Uuid;
 use super::sender::*;
 use crate::features::AppState;
+use crate::infra::db_drivers;
+use crate::workers::enqueue_telegram_task;
 
 
 #[derive(Deserialize)]
@@ -207,6 +209,9 @@ pub(super) async fn external_trigger_watcher(
         return (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Watcher not found" }))).into_response();
     };
     let w = super::watchers::row_to_watcher(&row);
+    if !w.active {
+        return Json(json!({ "success": false, "error": "Watcher is inactive" })).into_response();
+    }
     let Ok(Some(bot_row)) = sqlx::query("SELECT name, bot_token FROM telegram_bot_configs WHERE id = $1").bind(&w.bot_id).fetch_optional(&state.pg).await else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": "Bot not found" }))).into_response();
     };
@@ -233,33 +238,94 @@ pub(super) async fn external_trigger_watcher(
     let exec_id = format!("tgw-{}", &Uuid::new_v4().to_string()[..8]);
     let sched_label = format!("[Watcher] {}", w.name);
     let pcol = w.phone_column_name.as_deref().unwrap_or("user_hp");
+    let enrich_spec = if let (Some(cid), Some(_)) = (
+        w.connection_id.as_deref().filter(|s| !s.trim().is_empty()),
+        w.sql_query.as_deref().filter(|s| !s.trim().is_empty()),
+    ) {
+        db_drivers::load_conn_spec_by_id(&state.pg, cid).await.ok()
+    } else {
+        None
+    };
     let mut sent = 0i32;
     let mut failed = 0i32;
-    for (idx, item) in rows_arr.iter().enumerate() {
-        let Some(obj) = item.as_object() else { continue };
-        let msg = render_telegram_template(&w.template_message, obj);
-        let targets = resolve_recipient_targets(&state.pg, &w.bot_id, &w.recipient_mode, &masters, obj, pcol, idx).await;
-        for t in targets {
-            let Some(cid) = t.chat_id else {
-                let err_msg = t.error.unwrap_or_else(|| "Belum klik START pada bot Telegram ini".into());
-                failed += 1;
-                insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 0, 1, "GAGAL", &err_msg, &t.name, &t.phone, &msg).await;
-                continue;
-            };
-            match send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, &bot_token, &cid, &msg, 3).await {
-                SendOutcome::Success => {
-                    sent += 1;
-                    let det = format!("Terkirim ke Telegram (chat_id: {cid})");
-                    insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 1, 0, "BERHASIL", &det, &t.name, &t.phone, &msg).await;
-                }
-                SendOutcome::RetryableFailure(e) | SendOutcome::PermanentFailure(e) => {
+    let mut total_rows = 0usize;
+    for item in rows_arr.iter() {
+        let Some(raw_obj) = item.as_object() else { continue };
+        let final_rows = if let (Some(spec), Some(esql)) = (
+            enrich_spec.as_ref(),
+            w.sql_query.as_deref().filter(|s| !s.trim().is_empty()),
+        ) {
+            let p: std::collections::HashMap<String, Value> = raw_obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            db_drivers::execute_named_sql(spec, &state.ssh, esql, &p, false)
+                .await
+                .map(|r| if r.rows.is_empty() { vec![raw_obj.clone()] } else { r.rows })
+                .unwrap_or_else(|_| vec![raw_obj.clone()])
+        } else {
+            vec![raw_obj.clone()]
+        };
+        for (idx, obj) in final_rows.iter().enumerate() {
+            total_rows += 1;
+            let msg = render_telegram_template(&w.template_message, obj);
+            let targets = resolve_recipient_targets(&state.pg, &w.bot_id, &w.recipient_mode, &masters, obj, pcol, idx).await;
+            for t in targets {
+                let Some(cid) = t.chat_id else {
+                    let err_msg = t.error.unwrap_or_else(|| "Belum klik START pada bot Telegram ini".into());
                     failed += 1;
-                    insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 0, 1, "GAGAL", &e, &t.name, &t.phone, &msg).await;
+                    insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 0, 1, "GAGAL", &err_msg, &t.name, &t.phone, &msg).await;
+                    continue;
+                };
+                let task = json!({
+                    "id": Uuid::new_v4().to_string(),
+                    "executionId": exec_id,
+                    "botToken": bot_token,
+                    "chatId": cid,
+                    "message": msg,
+                    "scheduleId": w.id,
+                    "scheduleName": sched_label,
+                    "botId": w.bot_id,
+                    "botName": bot_name,
+                    "triggerType": w.watcher_type,
+                    "recipientName": t.name,
+                    "recipientPhone": t.phone,
+                    "round": 0,
+                });
+                if enqueue_telegram_task(&state.redis, &task).await {
+                    sent += 1;
+                } else {
+                    match send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, &bot_token, &cid, &msg, 3).await {
+                        SendOutcome::Success => {
+                            sent += 1;
+                            let det = format!("Terkirim ke Telegram (chat_id: {cid})");
+                            insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 1, 0, "BERHASIL", &det, &t.name, &t.phone, &msg).await;
+                        }
+                        SendOutcome::RetryableFailure(e) | SendOutcome::PermanentFailure(e) => {
+                            failed += 1;
+                            insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 0, 1, "GAGAL", &e, &t.name, &t.phone, &msg).await;
+                        }
+                    }
                 }
             }
         }
     }
-    Json(json!({ "success": failed == 0, "rowsProcessed": rows_arr.len(), "messagesSent": sent, "messagesFailed": failed })).into_response()
+    let st_label = if sent > 0 && failed == 0 {
+        "SUCCESS"
+    } else if sent > 0 {
+        "PARTIAL"
+    } else if failed > 0 {
+        "FAILED"
+    } else {
+        "SUCCESS"
+    };
+    let _ = sqlx::query(
+        "UPDATE telegram_watchers SET total_sent_count=COALESCE(total_sent_count,0)+$2, last_triggered_at=CURRENT_TIMESTAMP, last_status=$3, last_message=$4 WHERE id=$1",
+    )
+    .bind(&w.id)
+    .bind(sent as i64)
+    .bind(st_label)
+    .bind(format!("Webhook processed {total_rows} row(s), sent {sent}, failed {failed}"))
+    .execute(&state.pg)
+    .await;
+    Json(json!({ "success": failed == 0, "rowsProcessed": total_rows, "messagesSent": sent, "messagesFailed": failed })).into_response()
 }
 
 #[derive(Deserialize)]

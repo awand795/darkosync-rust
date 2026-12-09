@@ -529,7 +529,12 @@ async fn execute_single_route(
             }
             match auth_type.as_str() {
                 "BEARER" if !auth_val.is_empty() => {
-                    req = req.header("Authorization", format!("Bearer {auth_val}"));
+                    let hdr = if auth_val.len() >= 7 && auth_val[..7].eq_ignore_ascii_case("Bearer ") {
+                        auth_val.clone()
+                    } else {
+                        format!("Bearer {auth_val}")
+                    };
+                    req = req.header("Authorization", hdr);
                 }
                 "BASIC" if !auth_val.is_empty() => {
                     req = req.header(
@@ -538,7 +543,17 @@ async fn execute_single_route(
                     );
                 }
                 "API_KEY" if !auth_val.is_empty() => {
-                    req = req.header("X-API-Key", &auth_val);
+                    if let Some((hname, hval)) = auth_val.split_once(':') {
+                        let hn = hname.trim();
+                        let hv = hval.trim();
+                        if !hn.is_empty() {
+                            req = req.header(hn, hv);
+                        } else {
+                            req = req.header("X-API-Key", &auth_val);
+                        }
+                    } else {
+                        req = req.header("X-API-Key", &auth_val);
+                    }
                 }
                 _ => {}
             }
@@ -548,7 +563,26 @@ async fn execute_single_route(
                     if !has_content_type {
                         req = req.header("Content-Type", "application/x-www-form-urlencoded");
                     }
-                    req = req.body(rendered_body.clone());
+                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&rendered_body) {
+                        let pairs: Vec<(String, String)> = map
+                            .into_iter()
+                            .map(|(k, v)| {
+                                let sv = match v {
+                                    Value::String(s) => s,
+                                    Value::Null => String::new(),
+                                    other => other.to_string(),
+                                };
+                                (k, sv)
+                            })
+                            .collect();
+                        if let Ok(encoded) = serde_urlencoded::to_string(&pairs) {
+                            req = req.body(encoded);
+                        } else {
+                            req = req.body(rendered_body.clone());
+                        }
+                    } else {
+                        req = req.body(rendered_body.clone());
+                    }
                 } else if content_type != "NONE" {
                     if !has_content_type {
                         req = req.header("Content-Type", "application/json");
@@ -562,7 +596,7 @@ async fn execute_single_route(
                     let st = resp.status().as_u16();
                     last_status = st;
                     let text = resp.text().await.unwrap_or_default();
-                    if (200..400).contains(&st) {
+                    if (200..300).contains(&st) {
                         let parsed = serde_json::from_str::<Value>(&text)
                             .unwrap_or(Value::String(text));
                         let mut transformed = apply_response_mapping(response_mapping, &parsed, params);

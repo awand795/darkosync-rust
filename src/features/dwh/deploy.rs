@@ -555,10 +555,39 @@ pub async fn deploy_single_source_pipeline(
     } else {
         let ch_host = if tgt_spec.host == "localhost" || tgt_spec.host == "127.0.0.1" { "host.docker.internal" } else { &tgt_spec.host };
         let use_landing = phys_tables.len() > 1 || query.to_ascii_uppercase().contains(" JOIN ");
+        let base_dbz = state.config.debezium_base_url.trim_end_matches('/');
+        let mut merged_topics: Vec<String> = Vec::new();
+        let mut merged_topic_map: Vec<String> = Vec::new();
+        if let Ok(resp) = state.http.get(format!("{base_dbz}/connectors/{sink_conn_name}/config")).send().await {
+            if resp.status().is_success() {
+                if let Ok(existing_cfg) = resp.json::<Value>().await {
+                    if let Some(ex_topics) = existing_cfg["topics"].as_str() {
+                        for t in ex_topics.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if !merged_topics.iter().any(|x| x == t) {
+                                merged_topics.push(t.to_string());
+                            }
+                        }
+                    }
+                    if let Some(ex_map) = existing_cfg["topic2TableMap"].as_str() {
+                        for entry in ex_map.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if !merged_topic_map.iter().any(|x| x == entry) {
+                                merged_topic_map.push(entry.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for t in &all_topics {
+            if !merged_topics.iter().any(|x| x == t) {
+                merged_topics.push(t.clone());
+            }
+        }
+        let final_topics_csv = merged_topics.join(",");
         let mut sink_cfg = json!({
             "connector.class": "com.clickhouse.kafka.connect.ClickHouseSinkConnector",
             "tasks.max": "1",
-            "topics": topics_csv,
+            "topics": final_topics_csv,
             "hostname": ch_host,
             "port": tgt_spec.port.to_string(),
             "database": ch_db,
@@ -578,13 +607,14 @@ pub async fn deploy_single_source_pipeline(
             "consumer.override.auto.commit.interval.ms": "1000"
         });
         if !use_landing {
-            let topic_map: String = all_topics
-                .iter()
-                .map(|t| format!("{t}={clean_target}"))
-                .collect::<Vec<_>>()
-                .join(",");
+            for t in &all_topics {
+                let entry = format!("{t}={clean_target}");
+                if !merged_topic_map.iter().any(|x| x == &entry) {
+                    merged_topic_map.push(entry);
+                }
+            }
             if let Some(obj) = sink_cfg.as_object_mut() {
-                obj.insert("topic2TableMap".into(), Value::String(topic_map));
+                obj.insert("topic2TableMap".into(), Value::String(merged_topic_map.join(",")));
             }
         }
         register_connector(state, &sink_conn_name, &sink_cfg).await?;

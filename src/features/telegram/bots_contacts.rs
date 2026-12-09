@@ -184,8 +184,11 @@ pub(super) async fn upsert_contact(State(state): State<AppState>, Json(body): Js
         INSERT INTO telegram_contacts (id, bot_id, chat_id, phone_number, first_name, last_name, username, is_active, registered_at, updated_at)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
         ON CONFLICT (bot_id, chat_id) DO UPDATE SET
-            phone_number = EXCLUDED.phone_number, first_name = EXCLUDED.first_name,
-            last_name = EXCLUDED.last_name, username = EXCLUDED.username, is_active = EXCLUDED.is_active, updated_at = CURRENT_TIMESTAMP
+            phone_number = COALESCE(EXCLUDED.phone_number, telegram_contacts.phone_number),
+            first_name = COALESCE(EXCLUDED.first_name, telegram_contacts.first_name),
+            last_name = COALESCE(EXCLUDED.last_name, telegram_contacts.last_name),
+            username = COALESCE(EXCLUDED.username, telegram_contacts.username),
+            updated_at = CURRENT_TIMESTAMP
         RETURNING *
         "#,
     )

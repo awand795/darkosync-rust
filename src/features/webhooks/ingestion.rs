@@ -89,12 +89,49 @@ fn json_path_direct<'a>(val: &'a Value, path: &str) -> Option<&'a Value> {
             continue;
         }
         cur = match cur {
-            Value::Object(m) => m.get(p)?,
+            Value::Object(m) => {
+                if let Some(v) = m.get(p) {
+                    v
+                } else {
+                    let p_norm: String = p.chars().filter(|c| *c != '_').collect::<String>().to_ascii_lowercase();
+                    m.iter()
+                        .find(|(k, _)| {
+                            k.eq_ignore_ascii_case(p)
+                                || k.chars().filter(|c| *c != '_').collect::<String>().to_ascii_lowercase() == p_norm
+                        })
+                        .map(|(_, v)| v)?
+                }
+            }
             Value::Array(a) => a.get(p.parse::<usize>().ok()?)?,
             _ => return None,
         };
     }
     Some(cur)
+}
+
+fn expand_trigger_items(rows: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for r in rows {
+        match r {
+            Value::Array(arr) => out.extend(expand_trigger_items(arr)),
+            Value::Object(map) => {
+                let mut pushed_nested = false;
+                for container in ["orders", "data"] {
+                    if let Some(Value::Array(sub)) = map.get(container) {
+                        if !sub.is_empty() {
+                            out.extend(expand_trigger_items(sub));
+                            pushed_nested = true;
+                        }
+                    }
+                }
+                if !pushed_nested {
+                    out.push(r.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn json_path_lookup(val: &Value, path: &str) -> Option<Value> {
@@ -174,11 +211,23 @@ async fn run_enrichment_if_enabled(state: AppState, wh: WebhookConfigDto, rows: 
                 vec![(t, k)]
             });
 
+        let expanded_items = expand_trigger_items(&rows);
         let mut seen = HashSet::new();
-        for item in &rows {
+        for item in &expanded_items {
             let matched = rules.iter().all(|(fk, fv)| {
+                let expected = fv.trim();
+                if expected == "*" {
+                    return json_path_lookup(item, fk).is_some();
+                }
                 json_path_lookup(item, fk)
-                    .map(|v| db_drivers::json_scalar_to_string(&v).eq_ignore_ascii_case(fv))
+                    .map(|v| {
+                        let actual = db_drivers::json_scalar_to_string(&v);
+                        expected
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .any(|cand| cand == "*" || actual.eq_ignore_ascii_case(cand))
+                    })
                     .unwrap_or(false)
             });
             if !matched {
@@ -205,22 +254,34 @@ async fn run_enrichment_if_enabled(state: AppState, wh: WebhookConfigDto, rows: 
     }
 
     // Legacy Ginee enrichment fallback
+    let env_acc = std::env::var("GINEE_ACCESS_KEY").ok().filter(|s| !s.trim().is_empty());
+    let env_sec = std::env::var("GINEE_SECRET_KEY").ok().filter(|s| !s.trim().is_empty());
+    let env_country = std::env::var("GINEE_COUNTRY").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "ID".into());
+    let acc_opt = wh.enrichment_ginee_access_key.as_deref().filter(|s| !s.is_empty()).or(env_acc.as_deref());
+    let sec_opt = wh.enrichment_ginee_secret_key.as_deref().filter(|s| !s.is_empty()).or(env_sec.as_deref());
     if let (Some(acc), Some(sec), Some(cid), Some(tbl)) = (
-        wh.enrichment_ginee_access_key.as_deref().filter(|s| !s.is_empty()),
-        wh.enrichment_ginee_secret_key.as_deref().filter(|s| !s.is_empty()),
+        acc_opt,
+        sec_opt,
         wh.enrichment_target_connection_id.as_deref().filter(|s| !s.is_empty()),
         wh.enrichment_target_table.as_deref().filter(|s| !s.is_empty()),
     ) {
         let filter_status = wh.enrichment_filter_status.as_deref().unwrap_or("READY_TO_SHIP");
-        let order_ids: Vec<String> = rows
+        let expanded_items = expand_trigger_items(&rows);
+        let order_ids: Vec<String> = expanded_items
             .iter()
             .filter(|r| {
-                r["orderStatus"]
-                    .as_str()
-                    .map(|s| s.eq_ignore_ascii_case(filter_status))
-                    .unwrap_or(false)
+                ["orderStatus", "status", "order_status"]
+                    .iter()
+                    .filter_map(|k| json_path_lookup(r, k))
+                    .any(|v| db_drivers::json_scalar_to_string(&v).eq_ignore_ascii_case(filter_status))
             })
-            .filter_map(|r| r["orderId"].as_str().map(str::to_string))
+            .filter_map(|r| {
+                ["orderId", "order_id", "id"]
+                    .iter()
+                    .filter_map(|k| json_path_lookup(r, k))
+                    .map(|v| db_drivers::json_scalar_to_string(&v))
+                    .find(|s| !s.is_empty())
+            })
             .collect();
         if order_ids.is_empty() {
             return;
@@ -232,19 +293,27 @@ async fn run_enrichment_if_enabled(state: AppState, wh: WebhookConfigDto, rows: 
         let sig = B64_STD.encode(mac.finalize().into_bytes());
         for chunk in order_ids.chunks(50) {
             let body = json!({ "orderIds": chunk });
-            if let Ok(resp) = state
-                .http
-                .post(&url)
-                .header("Authorization", format!("{acc}:{sig}"))
-                .header("X-Advai-Country", "ID")
-                .json(&body)
-                .send()
-                .await
-            {
-                if let Ok(txt) = resp.text().await {
-                    let enriched_rows = bundle_payload_as_rows(&txt);
-                    let kd = wh.enrichment_kode_data.as_deref().unwrap_or("GINEE_READY_TO_SHIP");
-                    let _ = ingest_rows_to_target(&state, cid, tbl, kd, &enriched_rows).await;
+            for attempt in 0..4u64 {
+                if let Ok(resp) = state
+                    .http
+                    .post(&url)
+                    .header("Authorization", format!("{acc}:{sig}"))
+                    .header("X-Advai-Country", &env_country)
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    let st = resp.status().as_u16();
+                    if st == 429 || st >= 500 {
+                        tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt as u32))).await;
+                        continue;
+                    }
+                    if let Ok(txt) = resp.text().await {
+                        let enriched_rows = bundle_payload_as_rows(&txt);
+                        let kd = wh.enrichment_kode_data.as_deref().unwrap_or("GINEE_READY_TO_SHIP");
+                        let _ = ingest_rows_to_target(&state, cid, tbl, kd, &enriched_rows).await;
+                    }
+                    break;
                 }
             }
         }

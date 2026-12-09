@@ -179,7 +179,7 @@ pub async fn resolve_conn_from_json(pg: &PgPool, val: &Value) -> Result<TargetCo
 
     let pw_val = val.get("password").and_then(|v| v.as_str()).unwrap_or("");
     let password = if !pw_val.is_empty() {
-        pw_val.to_string()
+        decode_b64_if_encoded(pw_val)
     } else {
         db_spec.as_ref().map(|s| s.password.clone()).unwrap_or_default()
     };

@@ -307,6 +307,25 @@ pub(super) async fn delete_system_alert(
     StatusCode::OK
 }
 
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 pub fn evaluate_and_format_system_alert(
     rule_name: &str,
     target_disk: &str,
@@ -319,29 +338,43 @@ pub fn evaluate_and_format_system_alert(
 ) -> Option<(String, String)> {
     let esc = crate::features::core::notifications::escape_html;
     let ram_pct = metrics["memory"]["usagePercent"].as_f64().unwrap_or(0.0);
-    let ram_used = metrics["memory"]["usedHuman"].as_str().unwrap_or("-");
-    let ram_total = metrics["memory"]["totalHuman"].as_str().unwrap_or("-");
-    let cpu_pct = metrics["cpu"]["usagePercent"].as_f64().unwrap_or(0.0);
+    let ram_used = metrics["memory"]["usedBytes"]
+        .as_u64()
+        .map(format_bytes_human)
+        .unwrap_or_else(|| "-".to_string());
+    let ram_total = metrics["memory"]["totalBytes"]
+        .as_u64()
+        .map(format_bytes_human)
+        .unwrap_or_else(|| "-".to_string());
+    let cpu_pct = metrics["cpuUsagePercent"]
+        .as_f64()
+        .or_else(|| metrics["cpu"]["usagePercent"].as_f64())
+        .unwrap_or(0.0);
     let host = metrics["hostName"].as_str().unwrap_or("-");
 
     let disks = metrics["disks"].as_array().cloned().unwrap_or_default();
     let td_clean = target_disk.trim().to_ascii_lowercase();
     let match_all = td_clean.is_empty() || td_clean == "all" || td_clean == "semua";
-    let mut matched_disks: Vec<&Value> = if match_all {
+    let is_root_alias = matches!(td_clean.as_str(), "/" | "root" | "sda2" | "vda2" | "sda" | "vda");
+    let matched_disks: Vec<&Value> = if match_all {
         disks.iter().collect()
     } else {
         disks
             .iter()
             .filter(|d| {
                 let fs = d["filesystem"].as_str().unwrap_or("").to_ascii_lowercase();
-                let mp = d["mountPoint"].as_str().unwrap_or("").to_ascii_lowercase();
-                fs.contains(&td_clean) || mp == td_clean || (td_clean == "root" && mp == "/")
+                let mp = d["mount"]
+                    .as_str()
+                    .or_else(|| d["mountPoint"].as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let tmatch = d["targetMatch"].as_bool().unwrap_or(false);
+                fs.contains(&td_clean)
+                    || mp == td_clean
+                    || (is_root_alias && (mp == "/" || tmatch))
             })
             .collect()
     };
-    if matched_disks.is_empty() {
-        matched_disks = disks.iter().collect();
-    }
 
     let over_ram = check_ram && ram_pct >= ram_thresh;
     let mut over_disk = false;
@@ -357,8 +390,14 @@ pub fn evaluate_and_format_system_alert(
             let dp = d["usagePercent"].as_f64().unwrap_or(0.0);
             if dp >= disk_thresh {
                 over_disk = true;
-                let mp = d["mountPoint"].as_str().unwrap_or("/");
-                let free_h = d["availableHuman"].as_str().unwrap_or("-");
+                let mp = d["mount"]
+                    .as_str()
+                    .or_else(|| d["mountPoint"].as_str())
+                    .unwrap_or("/");
+                let free_h = d["freeBytes"]
+                    .as_u64()
+                    .map(format_bytes_human)
+                    .unwrap_or_else(|| "-".to_string());
                 reasons_html.push(format!("• <b>Disk <code>{}</code>:</b> <b>{dp:.1}%</b> (Threshold: {disk_thresh:.0}%, Free: {free_h})", esc(mp)));
                 reasons_md.push(format!("• **Disk `{}`:** **{dp:.1}%** (Threshold: {disk_thresh:.0}%, Free: {free_h})", mp));
             }
@@ -384,11 +423,18 @@ pub fn evaluate_and_format_system_alert(
 
     let mut disk_html = Vec::new();
     let mut disk_md = Vec::new();
-    for d in &matched_disks {
+    let summary_disks: Vec<&Value> = if matched_disks.is_empty() { disks.iter().collect() } else { matched_disks };
+    for d in &summary_disks {
         let fs = d["filesystem"].as_str().unwrap_or("-");
-        let mp = d["mountPoint"].as_str().unwrap_or("-");
+        let mp = d["mount"]
+            .as_str()
+            .or_else(|| d["mountPoint"].as_str())
+            .unwrap_or("-");
         let dp = d["usagePercent"].as_f64().unwrap_or(0.0);
-        let free_h = d["availableHuman"].as_str().unwrap_or("-");
+        let free_h = d["freeBytes"]
+            .as_u64()
+            .map(format_bytes_human)
+            .unwrap_or_else(|| "-".to_string());
         disk_html.push(format!("  • <code>{}</code> ({}) : <b>{dp:.1}%</b> (Free: {free_h})", esc(mp), esc(fs)));
         disk_md.push(format!("  • `{mp}` ({fs}) : **{dp:.1}%** (Free: {free_h})"));
     }

@@ -76,12 +76,14 @@ pub(super) async fn rename_group(State(state): State<AppState>, Json(body): Json
             Json(json!({ "error": "Module, oldName, and newName are required" })),
         );
     }
-    let _ = sqlx::query("UPDATE app_groups SET name = $3 WHERE module = $1 AND name = $2")
+    let _ = sqlx::query("DELETE FROM app_groups WHERE module = $1 AND name = $2")
         .bind(module)
         .bind(old_name)
-        .bind(new_name)
         .execute(&state.pg)
         .await;
+    if !new_name.eq_ignore_ascii_case("General") {
+        ensure_app_group(&state.pg, module, new_name).await;
+    }
     if module.eq_ignore_ascii_case("TELEGRAM") {
         let _ = sqlx::query("UPDATE telegram_schedules SET group_name = $2 WHERE group_name = $1")
             .bind(old_name)

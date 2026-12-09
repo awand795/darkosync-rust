@@ -139,7 +139,7 @@ pub(super) async fn create_optimize_schedule(State(state): State<AppState>, Json
 
 pub(super) async fn update_optimize_schedule(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<OptimizeScheduleDto>) -> impl IntoResponse {
     let norm = normalize_6_cron(&body.cron_expression);
-    if cron::Schedule::from_str(&norm).is_err() {
+    if cron::Schedule::from_str(&format!("{norm} *")).is_err() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid cron expression" }))).into_response();
     }
     match sqlx::query(

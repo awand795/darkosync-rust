@@ -291,7 +291,7 @@ pub(super) async fn reset_sequence(
     Query(q): Query<SeqResetQuery>,
 ) -> impl IntoResponse {
     match sqlx::query(
-        "UPDATE sch_sync.sequence_registry SET current_value = $2, updated_at = NOW() WHERE seq_key = $1",
+        "UPDATE sch_sync.sequence_registry SET current_value = $2, last_reset_date = CURRENT_DATE, updated_at = NOW() WHERE seq_key = $1",
     )
     .bind(&key)
     .bind(q.value)

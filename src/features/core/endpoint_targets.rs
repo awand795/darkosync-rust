@@ -154,7 +154,10 @@ pub(super) async fn test_target(State(state): State<AppState>, Json(body): Json<
     let method = Method::from_bytes(method_str.as_bytes()).unwrap_or(Method::GET);
 
     let started = Instant::now();
-    let mut req = state.http.request(method, url);
+    let mut req = state.http.request(method.clone(), url);
+    if matches!(method, Method::POST | Method::PUT) {
+        req = req.header("Content-Type", "application/json").body("{}");
+    }
     if let Some(hdrs) = body.get("headers") {
         if let Some(obj) = hdrs.as_object() {
             for (k, v) in obj {
@@ -177,8 +180,8 @@ pub(super) async fn test_target(State(state): State<AppState>, Json(body): Json<
         Ok(resp) => {
             let code = resp.status().as_u16() as i32;
             let text = resp.text().await.unwrap_or_default();
-            let truncated = if text.len() > 500 {
-                format!("{}...", &text[..500])
+            let truncated = if text.chars().count() > 500 {
+                format!("{}...", text.chars().take(500).collect::<String>())
             } else {
                 text
             };
