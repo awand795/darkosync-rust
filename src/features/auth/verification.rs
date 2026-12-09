@@ -14,6 +14,23 @@ pub struct VerifyEmailQuery {
     pub endpoint_id: Option<String>,
 }
 
+fn extract_target_table(explicit_tbl: Option<&str>, sql_query: Option<&str>) -> String {
+    if let Some(t) = explicit_tbl.map(str::trim).filter(|s| !s.is_empty()) {
+        return t.to_string();
+    }
+    if let Some(sql) = sql_query {
+        if let Ok(re) = regex::Regex::new(r#"(?i)INSERT\s+INTO\s+([a-zA-Z0-9_.`"-]+)"#) {
+            if let Some(cap) = re.captures(sql) {
+                let t = cap[1].trim_matches(|c| c == '"' || c == '`');
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+    }
+    "public.pengguna".to_string()
+}
+
 pub async fn verify_email_get(
     State(state): State<AppState>,
     Query(q): Query<VerifyEmailQuery>,
@@ -28,7 +45,7 @@ pub async fn verify_email_get(
 
     let rows = if let Some(eid) = q.endpoint_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         sqlx::query(
-            "SELECT connection_id, verification_user_table, verification_token_column, verification_status_column, verification_success_url FROM api_endpoints WHERE id = $1",
+            "SELECT connection_id, sql_query, verification_user_table, verification_token_column, verification_status_column, verification_success_url FROM api_endpoints WHERE id = $1",
         )
         .bind(eid)
         .fetch_all(&state.pg)
@@ -36,39 +53,12 @@ pub async fn verify_email_get(
         .unwrap_or_default()
     } else {
         sqlx::query(
-            "SELECT connection_id, verification_user_table, verification_token_column, verification_status_column, verification_success_url FROM api_endpoints WHERE enable_email_verification = TRUE OR auth_action = 'REGISTER'",
+            "SELECT connection_id, sql_query, verification_user_table, verification_token_column, verification_status_column, verification_success_url FROM api_endpoints WHERE enable_email_verification = TRUE OR auth_action = 'REGISTER'",
         )
         .fetch_all(&state.pg)
         .await
         .unwrap_or_default()
     };
-
-fn extract_target_table(explicit_tbl: Option<&str>, sql_query: Option<&str>) -> String {
-    if let Some(t) = explicit_tbl.map(str::trim).filter(|s| !s.is_empty()) {
-        return t.to_string();
-    }
-    if let Some(sql) = sql_query {
-        if let Ok(re) = regex::Regex::new(r"(?i)INSERT\s+INTO\s+([a-zA-Z0-9_.`\"-]+)") {
-            if let Some(cap) = re.captures(sql) {
-                let t = cap[1].trim_matches(|c| c == '"' || c == '`');
-                if !t.is_empty() {
-                    return t.to_string();
-                }
-            }
-        }
-    }
-    "public.pengguna".to_string()
-}
-
-pub async fn execute_verify_email_for_token(state: &AppState, token: &str, endpoint_id: Option<&str>) -> (StatusCode, Html<String>) {
-    let eid = endpoint_id.unwrap_or("").trim();
-    let rows = sqlx::query(
-        "SELECT id, connection_id, sql_query, verification_user_table, verification_token_column, verification_status_column, verification_success_url FROM api_endpoints WHERE ($1 <> '' AND id = $1) OR enable_email_verification = TRUE ORDER BY CASE WHEN id = $1 THEN 0 ELSE 1 END",
-    )
-    .bind(eid)
-    .fetch_all(&state.pg)
-    .await
-    .unwrap_or_default();
 
     for r in rows {
         let conn_id: String = r.try_get("connection_id").unwrap_or_default();
