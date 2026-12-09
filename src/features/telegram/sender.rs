@@ -427,42 +427,6 @@ pub async fn insert_telegram_log(
     log_id
 }
 
-#[allow(dead_code)]
-pub async fn resolve_chat_id_for_phone(pg: &PgPool, bot_id: &str, phone_or_chat: &str) -> Option<(String, String)> {
-    let trimmed = phone_or_chat.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
-    let candidates = normalize_phone_candidates(&digits);
-    let rows = sqlx::query(
-        "SELECT id, chat_id, COALESCE(first_name,'') || ' ' || COALESCE(last_name,'') AS full_name, phone_number FROM telegram_contacts WHERE bot_id = $1 AND is_active = TRUE",
-    )
-    .bind(bot_id)
-    .fetch_all(pg)
-    .await
-    .unwrap_or_default();
-    for r in &rows {
-        let id: String = r.try_get("id").unwrap_or_default();
-        let cid: String = r.try_get("chat_id").unwrap_or_default();
-        let phone: String = r.try_get::<Option<String>, _>("phone_number").ok().flatten().unwrap_or_default();
-        let fname: String = r.try_get::<Option<String>, _>("full_name").ok().flatten().unwrap_or_default();
-        if id == trimmed
-            || cid == trimmed
-            || (!candidates.is_empty() && !phone.is_empty() && candidates.iter().any(|c| normalize_phone_candidates(&phone).contains(c)))
-        {
-            let clean_name = if fname.trim().is_empty() { cid.clone() } else { fname.trim().to_string() };
-            return Some((cid, clean_name));
-        }
-    }
-    if (trimmed.starts_with('-') && trimmed[1..].chars().all(|c| c.is_ascii_digit()))
-        || (trimmed.chars().all(|c| c.is_ascii_digit()) && !looks_like_phone_number(trimmed))
-    {
-        return Some((trimmed.to_string(), trimmed.to_string()));
-    }
-    None
-}
-
 fn extract_row_user_label(row: &Map<String, Value>, idx: usize) -> String {
     for key in ["user_name", "nama", "customer", "name"] {
         if let Some(v) = row.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| db_drivers::json_scalar_to_string(v)) {
