@@ -374,7 +374,7 @@ impl S3Service {
         }
         let target_month = if month.trim().is_empty() { "ALL" } else { month.trim() };
         let target_date = if date.trim().is_empty() { "ALL" } else { date.trim() };
-        let page_limit = max_keys.clamp(50, 2000);
+        let page_limit = max_keys.clamp(50, 10000);
 
         let mut folders: Vec<serde_json::Value> = Vec::new();
         let mut items: Vec<serde_json::Value> = Vec::new();
@@ -516,7 +516,7 @@ impl S3Service {
                 None
             };
             safety_loops += 1;
-            if !is_truncated || items.len() >= page_limit || safety_loops >= 30 {
+            if !is_truncated || items.len() >= page_limit || safety_loops >= 50 {
                 break;
             }
         }
