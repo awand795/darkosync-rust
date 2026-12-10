@@ -51,6 +51,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(telegram::router())
         .merge(dwh::router())
         .merge(s3_gallery::admin::router())
+        .merge(s3_gallery::folder_sync::router())
         .merge(s3_gallery::public::router())
         .with_state(state)
 }

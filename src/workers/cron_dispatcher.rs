@@ -262,6 +262,20 @@ pub(super) async fn cron_dispatcher_loop(state: AppState) {
             }
         }
 
+        // 6b. S3 Remote Folder Sync Schedules (SSH -> S3)
+        if let Ok(rows) = sqlx::query("SELECT id, cron_expression FROM s3_sync_jobs WHERE is_active = TRUE AND TRIM(cron_expression) <> ''").fetch_all(&state.pg).await {
+            for r in rows {
+                let id: String = r.try_get("id").unwrap_or_default();
+                let expr: String = r.try_get("cron_expression").unwrap_or_default();
+                if cron_matches_minute(&expr, now_wib) {
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        crate::features::s3_gallery::folder_sync::run_s3_sync_job(st, id, false).await;
+                    });
+                }
+            }
+        }
+
         // 7. System Alert Schedules
         if let Ok(rows) = sqlx::query("SELECT * FROM system_alert_schedules WHERE is_active = TRUE").fetch_all(&state.pg).await {
             for r in rows {

@@ -607,6 +607,44 @@ impl S3Service {
         }))
     }
 
+    /// Uploads raw bytes directly to `target_key` (used by background SFTP->S3 folder sync).
+    /// Returns `Ok(true)` if uploaded, `Ok(false)` if skipped because key already exists and `!overwrite`.
+    pub async fn put_exact_object(
+        &self,
+        p: &S3Profile,
+        bucket: &str,
+        target_key: &str,
+        bytes: Vec<u8>,
+        overwrite: bool,
+    ) -> Result<bool, String> {
+        let clean_key = target_key.trim().trim_start_matches('/').to_string();
+        if clean_key.is_empty() {
+            return Err("Target key kosong.".to_string());
+        }
+        let bucket_region = self.resolve_bucket_region(p, bucket).await;
+        if !overwrite && self.head_exists(p, bucket, &bucket_region, &clean_key).await {
+            return Ok(false);
+        }
+        let resolved_ct = guess_content_type(&clean_key).to_string();
+        let (status, _, resp_bytes) = self
+            .send_signed(
+                p,
+                Method::PUT,
+                Some(bucket),
+                Some(&clean_key),
+                BTreeMap::new(),
+                bytes,
+                vec![("content-type", resolved_ct)],
+                Some(&bucket_region),
+            )
+            .await?;
+        if !status.is_success() {
+            let xml = String::from_utf8_lossy(&resp_bytes);
+            return Err(extract_s3_error(&xml, status));
+        }
+        Ok(true)
+    }
+
     pub async fn download_object(
         &self,
         p: &S3Profile,
@@ -1216,7 +1254,7 @@ pub fn classify_file_type(key: &str) -> &'static str {
     }
 }
 
-fn is_supported_key(key: &str) -> bool {
+pub fn is_supported_key(key: &str) -> bool {
     let ext = match key.rsplit('.').next() {
         Some(e) if e.len() < key.len() => e.to_ascii_lowercase(),
         _ => return false,

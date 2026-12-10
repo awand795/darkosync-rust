@@ -632,11 +632,60 @@ async fn init_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS s3_sync_jobs (
+            id VARCHAR(64) PRIMARY KEY,
+            name VARCHAR(200) NOT NULL,
+            profile_id VARCHAR(64) NOT NULL,
+            bucket VARCHAR(255) NOT NULL,
+            base_prefix TEXT NOT NULL DEFAULT '',
+            ssh_host VARCHAR(255) NOT NULL,
+            ssh_port INT NOT NULL DEFAULT 22,
+            ssh_username VARCHAR(150) NOT NULL,
+            ssh_password TEXT NOT NULL DEFAULT '',
+            ssh_key_file TEXT NOT NULL DEFAULT '',
+            source_path TEXT NOT NULL,
+            allowed_extensions TEXT NOT NULL DEFAULT '',
+            concurrency INT NOT NULL DEFAULT 6,
+            overwrite BOOLEAN NOT NULL DEFAULT FALSE,
+            cron_expression VARCHAR(120) NOT NULL DEFAULT '',
+            is_active BOOLEAN NOT NULL DEFAULT FALSE,
+            status VARCHAR(32) NOT NULL DEFAULT 'IDLE',
+            total_files BIGINT NOT NULL DEFAULT 0,
+            uploaded_count BIGINT NOT NULL DEFAULT 0,
+            skipped_count BIGINT NOT NULL DEFAULT 0,
+            failed_count BIGINT NOT NULL DEFAULT 0,
+            last_message TEXT NOT NULL DEFAULT '',
+            last_run_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS s3_sync_checkpoints (
+            job_id VARCHAR(64) NOT NULL,
+            rel_path TEXT NOT NULL,
+            file_size BIGINT NOT NULL DEFAULT 0,
+            mtime_sec BIGINT NOT NULL DEFAULT 0,
+            s3_key TEXT NOT NULL DEFAULT '',
+            status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+            error_message TEXT NOT NULL DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (job_id, rel_path)
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_s3_sync_cp_job_status ON s3_sync_checkpoints (job_id, status)",
     ];
 
     for stmt in ddl_statements {
         sqlx::query(stmt).execute(pool).await?;
     }
+
+    let _ = sqlx::query(
+        "UPDATE s3_sync_jobs SET status = 'PAUSED', last_message = 'Server restarted; siap dilanjutkan.' WHERE status IN ('RUNNING', 'SCANNING')",
+    )
+    .execute(pool)
+    .await;
 
     // Seed default telegram_api_tokens row if empty
     let tg_tok_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM telegram_api_tokens")
