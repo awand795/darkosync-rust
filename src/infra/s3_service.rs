@@ -374,7 +374,48 @@ impl S3Service {
         }
         let target_month = if month.trim().is_empty() { "ALL" } else { month.trim() };
         let target_date = if date.trim().is_empty() { "ALL" } else { date.trim() };
-        let page_limit = max_keys.clamp(50, 10000);
+fn evaluate_gallery_object(
+    key: &str,
+    last_modified: Option<&str>,
+    clean_prefix: &str,
+    include_subfolders: bool,
+    target_date: &str,
+    target_month: &str,
+    jakarta: &FixedOffset,
+) -> Option<(Option<DateTime<Utc>>, String)> {
+    if key.ends_with('/') || !is_supported_key(key) {
+        return None;
+    }
+    if !include_subfolders {
+        let rel = key.strip_prefix(clean_prefix).unwrap_or(key);
+        if rel.contains('/') {
+            return None;
+        }
+    }
+    let lm_opt = last_modified
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
+    let lm_jkt = lm_opt.map(|dt| dt.with_timezone(jakarta));
+
+    if !target_date.eq_ignore_ascii_case("ALL") {
+        let dt = lm_jkt?;
+        if dt.format("%Y-%m-%d").to_string() != target_date {
+            return None;
+        }
+    } else if !target_month.eq_ignore_ascii_case("ALL") {
+        let dt = lm_jkt?;
+        if dt.format("%Y-%m").to_string() != target_month {
+            return None;
+        }
+    }
+
+    let date_key = lm_jkt
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "Unknown".to_string());
+    Some((lm_opt, date_key))
+}
+
+        let page_limit = max_keys.clamp(50, 1000);
 
         let mut folders: Vec<serde_json::Value> = Vec::new();
         let mut items: Vec<serde_json::Value> = Vec::new();
@@ -461,40 +502,20 @@ impl S3Service {
             let parsed = parse_list_v2_xml(&xml);
 
             for obj in parsed.contents {
-                if obj.key.ends_with('/') || !is_supported_key(&obj.key) {
+                let Some((lm_opt, date_key)) = evaluate_gallery_object(
+                    &obj.key,
+                    obj.last_modified.as_deref(),
+                    &clean_prefix,
+                    include_subfolders,
+                    target_date,
+                    target_month,
+                    &jakarta,
+                ) else {
                     continue;
-                }
-                if !include_subfolders {
-                    let rel = obj.key.strip_prefix(&clean_prefix).unwrap_or(&obj.key);
-                    if rel.contains('/') {
-                        continue;
-                    }
-                }
-
-                let lm_opt = obj
-                    .last_modified
-                    .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&Utc));
-                let lm_jkt = lm_opt.map(|dt| dt.with_timezone(&jakarta));
-
-                if !target_date.eq_ignore_ascii_case("ALL") {
-                    let Some(dt) = lm_jkt else { continue };
-                    if dt.format("%Y-%m-%d").to_string() != target_date {
-                        continue;
-                    }
-                } else if !target_month.eq_ignore_ascii_case("ALL") {
-                    let Some(dt) = lm_jkt else { continue };
-                    if dt.format("%Y-%m").to_string() != target_month {
-                        continue;
-                    }
-                }
+                };
 
                 let url = self.presign_get_url(p, bucket, &obj.key, &bucket_region, 3600);
                 let file_name = obj.key.rsplit('/').next().unwrap_or(&obj.key);
-                let date_key = lm_jkt
-                    .map(|dt| dt.format("%Y-%m-%d").to_string())
-                    .unwrap_or_else(|| "Unknown".to_string());
 
                 items.push(serde_json::json!({
                     "key": obj.key,
@@ -516,8 +537,74 @@ impl S3Service {
                 None
             };
             safety_loops += 1;
-            if !is_truncated || items.len() >= page_limit || safety_loops >= 50 {
+            if !is_truncated || items.len() >= page_limit || safety_loops >= 30 {
                 break;
+            }
+        }
+
+        let mut total_count: usize = items.len();
+        let mut date_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for it in &items {
+            if let Some(dk) = it.get("dateKey").and_then(|v| v.as_str()) {
+                *date_counts.entry(dk.to_string()).or_insert(0) += 1;
+            }
+        }
+
+        // On initial page load, if S3 still has more objects, scan remaining XML metadata (without presigning)
+        // so the UI can display exact totalCount and per-date counts even when loading 1,000 items per batch.
+        if continuation_token.trim().is_empty() && is_truncated {
+            let mut count_tok = next_token.clone();
+            let mut count_loops = 0;
+            while let Some(tok) = count_tok.take() {
+                let mut q = BTreeMap::new();
+                q.insert("list-type".to_string(), "2".to_string());
+                q.insert("prefix".to_string(), clean_prefix.clone());
+                q.insert("max-keys".to_string(), "1000".to_string());
+                if !include_subfolders {
+                    q.insert("delimiter".to_string(), "/".to_string());
+                }
+                q.insert("continuation-token".to_string(), tok);
+
+                let Ok((status, _, bytes)) = self
+                    .send_signed(
+                        p,
+                        Method::GET,
+                        Some(bucket),
+                        None,
+                        q,
+                        Vec::new(),
+                        Vec::new(),
+                        Some(&bucket_region),
+                    )
+                    .await
+                else {
+                    break;
+                };
+                if !status.is_success() {
+                    break;
+                }
+                let xml = String::from_utf8_lossy(&bytes);
+                let parsed = parse_list_v2_xml(&xml);
+                for obj in parsed.contents {
+                    if let Some((_, date_key)) = evaluate_gallery_object(
+                        &obj.key,
+                        obj.last_modified.as_deref(),
+                        &clean_prefix,
+                        include_subfolders,
+                        target_date,
+                        target_month,
+                        &jakarta,
+                    ) {
+                        total_count += 1;
+                        *date_counts.entry(date_key).or_insert(0) += 1;
+                    }
+                }
+                count_loops += 1;
+                if parsed.is_truncated && count_loops < 100 {
+                    count_tok = parsed.next_continuation_token;
+                } else {
+                    break;
+                }
             }
         }
 
@@ -534,6 +621,8 @@ impl S3Service {
             "region": bucket_region,
             "folders": folders,
             "items": items,
+            "totalCount": total_count,
+            "dateCounts": date_counts,
             "isTruncated": is_truncated,
             "nextContinuationToken": next_token
         }))
