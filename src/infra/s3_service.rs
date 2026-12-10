@@ -461,8 +461,14 @@ impl S3Service {
             let parsed = parse_list_v2_xml(&xml);
 
             for obj in parsed.contents {
-                if obj.key.ends_with('/') || !is_image_key(&obj.key) {
+                if obj.key.ends_with('/') || !is_supported_key(&obj.key) {
                     continue;
+                }
+                if !include_subfolders {
+                    let rel = obj.key.strip_prefix(&clean_prefix).unwrap_or(&obj.key);
+                    if rel.contains('/') {
+                        continue;
+                    }
                 }
 
                 let lm_opt = obj
@@ -493,6 +499,8 @@ impl S3Service {
                 items.push(serde_json::json!({
                     "key": obj.key,
                     "fileName": file_name,
+                    "contentType": guess_content_type(&obj.key),
+                    "fileType": classify_file_type(&obj.key),
                     "size": obj.size,
                     "lastModified": lm_opt.map(|d| d.to_rfc3339()),
                     "dateKey": date_key,
@@ -1148,6 +1156,31 @@ pub fn sanitize_file_name(raw: &str) -> String {
     }
 }
 
+pub fn split_folder_and_file(base_folder: &str, raw_path_or_name: &str) -> (String, String) {
+    let norm = raw_path_or_name
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_string();
+    let (sub_dir, fname) = match norm.rfind('/') {
+        Some(idx) => (&norm[..idx], &norm[idx + 1..]),
+        None => ("", norm.as_str()),
+    };
+    let clean_sub: String = sub_dir
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && !s.contains(".."))
+        .collect::<Vec<_>>()
+        .join("/");
+    let base_norm = normalize_folder_prefix(base_folder);
+    let combined_folder = if clean_sub.is_empty() {
+        base_norm
+    } else {
+        format!("{base_norm}{clean_sub}/")
+    };
+    (combined_folder, sanitize_file_name(fname))
+}
+
 pub fn guess_content_type(file_name: &str) -> &'static str {
     let ext = file_name
         .rsplit('.')
@@ -1163,17 +1196,48 @@ pub fn guess_content_type(file_name: &str) -> &'static str {
         "svg" => "image/svg+xml",
         "avif" => "image/avif",
         "heic" => "image/heic",
+        "pdf" => "application/pdf",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "csv" => "text/csv",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         _ => "application/octet-stream",
     }
 }
 
-fn is_image_key(key: &str) -> bool {
+pub fn classify_file_type(key: &str) -> &'static str {
+    let ext = key.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => "pdf",
+        "xls" | "xlsx" | "csv" => "excel",
+        "doc" | "docx" => "word",
+        _ => "image",
+    }
+}
+
+fn is_supported_key(key: &str) -> bool {
     let ext = match key.rsplit('.').next() {
         Some(e) if e.len() < key.len() => e.to_ascii_lowercase(),
         _ => return false,
     };
     matches!(
         ext.as_str(),
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "avif" | "heic" | "jfif"
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "svg"
+            | "avif"
+            | "heic"
+            | "jfif"
+            | "pdf"
+            | "xls"
+            | "xlsx"
+            | "csv"
+            | "doc"
+            | "docx"
     )
 }

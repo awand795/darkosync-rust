@@ -1,5 +1,6 @@
 ﻿use axum::{
-    extract::{Query, State},
+    body::Bytes,
+    extract::{FromRequest, Multipart, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -11,7 +12,9 @@ use serde::Deserialize;
 
 use super::admin::find_profile;
 use crate::features::AppState;
-use crate::infra::s3_service::{normalize_folder_prefix, sanitize_file_name, S3ApiToken};
+use crate::infra::s3_service::{
+    normalize_folder_prefix, sanitize_file_name, split_folder_and_file, S3ApiToken,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +39,7 @@ pub struct ListQuery {
     pub month: String,
     #[serde(default)]
     pub include_base64: bool,
+    pub include_subfolders: Option<bool>,
     pub max_keys: Option<usize>,
 }
 
@@ -182,13 +186,13 @@ fn build_photo_json(key: &str, file_name: &str, ct: &str, lm: Option<String>, by
 async fn upload_photos(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
+    req: Request,
+) -> Response {
     let Some(token) = authenticate(&state, &headers).await else {
-        return unauthorized();
+        return unauthorized().into_response();
     };
     if !token.allow_upload {
-        return forbidden("upload");
+        return forbidden("upload").into_response();
     }
 
     let prof = match find_profile(&state, &token.profile_id).await {
@@ -198,55 +202,155 @@ async fn upload_photos(
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "success": false, "error": e })),
             )
+                .into_response();
         }
     };
 
-    let default_folder = body.get("folder").and_then(|v| v.as_str()).unwrap_or("");
-    let default_overwrite = body.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
-
-    let files_input: Vec<serde_json::Value> = if let Some(arr) = body.get("files").and_then(|v| v.as_array()) {
-        arr.clone()
-    } else if body.get("base64").is_some() {
-        vec![body.clone()]
-    } else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "success": false,
-                "error": "Body harus berisi array 'files' atau field 'base64' & 'fileName'."
-            })),
-        );
-    };
+    let is_multipart = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
 
     let mut uploaded = Vec::new();
     let mut errors = Vec::new();
 
-    for f in files_input {
-        let fname = f.get("fileName").and_then(|v| v.as_str()).unwrap_or("");
-        let raw_b64 = f.get("base64").and_then(|v| v.as_str()).unwrap_or("");
-        let folder = f.get("folder").and_then(|v| v.as_str()).unwrap_or(default_folder);
-        let explicit_ct = f.get("contentType").and_then(|v| v.as_str());
-        let overwrite = f.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(default_overwrite);
+    if is_multipart {
+        let mut multipart = match Multipart::from_request(req, &state).await {
+            Ok(m) => m,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "success": false, "error": format!("Multipart tidak valid: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        let mut default_folder = String::new();
+        let mut overwrite = false;
+        let mut files: Vec<(String, Option<String>, Vec<u8>)> = Vec::new();
+        let mut rel_paths: Vec<String> = Vec::new();
 
-        match decode_base64_payload(raw_b64) {
-            Ok((bytes, detected_ct)) => {
-                let ct = explicit_ct.or(detected_ct.as_deref());
-                let target_folder = combine_folder(token.base_prefix.as_deref(), folder);
-                match state
-                    .s3
-                    .upload_bytes(&prof, &token.bucket, &target_folder, fname, bytes, ct, overwrite)
-                    .await
-                {
-                    Ok(mut res) => {
-                        if let Some(obj) = res.as_object_mut() {
-                            obj.remove("url");
-                        }
-                        uploaded.push(res);
-                    }
-                    Err(e) => errors.push(serde_json::json!({ "fileName": fname, "message": e })),
+        while let Ok(Some(field)) = multipart.next_field().await {
+            let name = field.name().unwrap_or("").to_string();
+            if name == "files" || name == "file" {
+                let file_name = field.file_name().unwrap_or("file.bin").to_string();
+                let ct = field.content_type().map(|s| s.to_string());
+                if let Ok(bytes) = field.bytes().await {
+                    files.push((file_name, ct, bytes.to_vec()));
+                }
+            } else if let Ok(txt) = field.text().await {
+                match name.as_str() {
+                    "folder" | "prefix" => default_folder = txt,
+                    "overwrite" => overwrite = txt.eq_ignore_ascii_case("true"),
+                    "relativePaths" | "relativePath" => rel_paths.push(txt),
+                    _ => {}
                 }
             }
-            Err(e) => errors.push(serde_json::json!({ "fileName": fname, "message": e })),
+        }
+
+        if files.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "success": false, "error": "Tidak ada file yang dikirim di field 'files'." })),
+            )
+                .into_response();
+        }
+
+        for (idx, (fname, ct, bytes)) in files.into_iter().enumerate() {
+            let raw_rel = rel_paths
+                .get(idx)
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&fname);
+            let combined_base = combine_folder(token.base_prefix.as_deref(), &default_folder);
+            let (target_folder, clean_fname) = split_folder_and_file(&combined_base, raw_rel);
+            match state
+                .s3
+                .upload_bytes(&prof, &token.bucket, &target_folder, &clean_fname, bytes, ct.as_deref(), overwrite)
+                .await
+            {
+                Ok(mut res) => {
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.remove("url");
+                    }
+                    uploaded.push(res);
+                }
+                Err(e) => errors.push(serde_json::json!({ "fileName": raw_rel, "message": e })),
+            }
+        }
+    } else {
+        let raw_bytes = match Bytes::from_request(req, &state).await {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "success": false, "error": format!("Body tidak valid: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        let body: serde_json::Value = match serde_json::from_slice(&raw_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "success": false, "error": format!("JSON tidak valid: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+
+        let default_folder = body.get("folder").and_then(|v| v.as_str()).unwrap_or("");
+        let default_overwrite = body.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        let files_input: Vec<serde_json::Value> = if let Some(arr) = body.get("files").and_then(|v| v.as_array()) {
+            arr.clone()
+        } else if body.get("base64").is_some() {
+            vec![body.clone()]
+        } else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "success": false,
+                    "error": "Body harus berisi array 'files' atau field 'base64' & 'fileName'."
+                })),
+            )
+                .into_response();
+        };
+
+        for f in files_input {
+            let fname = f.get("fileName").and_then(|v| v.as_str()).unwrap_or("");
+            let rel_path = f
+                .get("relativePath")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fname);
+            let raw_b64 = f.get("base64").and_then(|v| v.as_str()).unwrap_or("");
+            let folder = f.get("folder").and_then(|v| v.as_str()).unwrap_or(default_folder);
+            let explicit_ct = f.get("contentType").and_then(|v| v.as_str());
+            let overwrite = f.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(default_overwrite);
+
+            match decode_base64_payload(raw_b64) {
+                Ok((bytes, detected_ct)) => {
+                    let ct = explicit_ct.or(detected_ct.as_deref());
+                    let combined_base = combine_folder(token.base_prefix.as_deref(), folder);
+                    let (target_folder, clean_fname) = split_folder_and_file(&combined_base, rel_path);
+                    match state
+                        .s3
+                        .upload_bytes(&prof, &token.bucket, &target_folder, &clean_fname, bytes, ct, overwrite)
+                        .await
+                    {
+                        Ok(mut res) => {
+                            if let Some(obj) = res.as_object_mut() {
+                                obj.remove("url");
+                            }
+                            uploaded.push(res);
+                        }
+                        Err(e) => errors.push(serde_json::json!({ "fileName": rel_path, "message": e })),
+                    }
+                }
+                Err(e) => errors.push(serde_json::json!({ "fileName": rel_path, "message": e })),
+            }
         }
     }
 
@@ -260,6 +364,7 @@ async fn upload_photos(
             "errors": errors
         })),
     )
+        .into_response()
 }
 
 async fn get_single_photo(
@@ -467,7 +572,16 @@ async fn list_photos(
 
     match state
         .s3
-        .list_gallery_objects(&prof, &token.bucket, &target_folder, &q.month, "", true, "", limit)
+        .list_gallery_objects(
+            &prof,
+            &token.bucket,
+            &target_folder,
+            &q.month,
+            "",
+            q.include_subfolders.unwrap_or(true),
+            "",
+            limit,
+        )
         .await
     {
         Ok(listed) => {

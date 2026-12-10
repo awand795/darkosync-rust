@@ -10,7 +10,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::features::AppState;
-use crate::infra::s3_service::{S3ApiToken, S3Profile};
+use crate::infra::s3_service::{split_folder_and_file, S3ApiToken, S3Profile};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -385,11 +385,12 @@ async fn upload_objects(
     let mut prefix = uq.prefix.unwrap_or_default();
     let mut overwrite = uq.overwrite.unwrap_or(false);
     let mut files: Vec<(String, Option<String>, Vec<u8>)> = Vec::new();
+    let mut rel_paths: Vec<String> = Vec::new();
 
     while let Ok(Some(field)) = multipart.next_field().await {
         let name = field.name().unwrap_or("").to_string();
         if name == "files" {
-            let file_name = field.file_name().unwrap_or("image.png").to_string();
+            let file_name = field.file_name().unwrap_or("file.bin").to_string();
             let ct = field.content_type().map(|s| s.to_string());
             if let Ok(bytes) = field.bytes().await {
                 files.push((file_name, ct, bytes.to_vec()));
@@ -400,6 +401,7 @@ async fn upload_objects(
                 "bucket" => bucket = txt,
                 "prefix" => prefix = txt,
                 "overwrite" => overwrite = txt.eq_ignore_ascii_case("true"),
+                "relativePaths" | "relativePath" => rel_paths.push(txt),
                 _ => {}
             }
         }
@@ -424,14 +426,20 @@ async fn upload_objects(
 
     let mut uploaded = Vec::new();
     let mut errors = Vec::new();
-    for (fname, ct, bytes) in files {
+    for (idx, (fname, ct, bytes)) in files.into_iter().enumerate() {
+        let raw_rel = rel_paths
+            .get(idx)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&fname);
+        let (target_folder, clean_fname) = split_folder_and_file(&prefix, raw_rel);
         match state
             .s3
-            .upload_bytes(&prof, &bucket, &prefix, &fname, bytes, ct.as_deref(), overwrite)
+            .upload_bytes(&prof, &bucket, &target_folder, &clean_fname, bytes, ct.as_deref(), overwrite)
             .await
         {
             Ok(item) => uploaded.push(item),
-            Err(e) => errors.push(serde_json::json!({ "fileName": fname, "message": e })),
+            Err(e) => errors.push(serde_json::json!({ "fileName": raw_rel, "message": e })),
         }
     }
 
