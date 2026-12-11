@@ -1,5 +1,6 @@
 use axum::{extract::{Path, Query, State}, http::StatusCode, response::IntoResponse, Json};
 use chrono::NaiveDateTime;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::Row;
@@ -53,19 +54,30 @@ pub async fn scan_pg_replication_slots(state: &AppState, conn_id: Option<&str>) 
                COALESCE(pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)), '0 bytes') AS wal_retained
         FROM pg_replication_slots
     "#;
-    let mut results = Vec::new();
-    for (cname, spec) in conns {
-        if let Ok((_, rows)) = db_drivers::execute_query_rows(&spec, &state.ssh, sql).await {
-            for r in rows {
-                let mut m = Map::new();
-                m.insert("connection_id".into(), json!(spec.id));
-                m.insert("connection_name".into(), json!(cname));
-                for (k, v) in r {
-                    m.insert(k, v);
+    let per_conn_results: Vec<Vec<Value>> = stream::iter(conns)
+        .map(|(cname, spec)| async move {
+            let mut out = Vec::new();
+            let fut = db_drivers::execute_query_rows(&spec, &state.ssh, sql);
+            if let Ok(Ok((_, rows))) = tokio::time::timeout(std::time::Duration::from_secs(6), fut).await {
+                for r in rows {
+                    let mut m = Map::new();
+                    m.insert("connection_id".into(), json!(spec.id));
+                    m.insert("connection_name".into(), json!(cname));
+                    for (k, v) in r {
+                        m.insert(k, v);
+                    }
+                    out.push(Value::Object(m));
                 }
-                results.push(Value::Object(m));
             }
-        }
+            out
+        })
+        .buffer_unordered(12)
+        .collect()
+        .await;
+
+    let mut results = Vec::new();
+    for batch in per_conn_results {
+        results.extend(batch);
     }
     results
 }
