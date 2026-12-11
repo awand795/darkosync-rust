@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
 use chrono::{DateTime, FixedOffset, Utc};
+use futures_util::stream::StreamExt;
 use hmac::{Hmac, Mac};
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -446,6 +447,7 @@ fn evaluate_gallery_object(
                 return Err(extract_s3_error(&xml, status));
             }
             let parsed = parse_list_v2_xml(&xml);
+            let mut folder_entries: Vec<(String, String)> = Vec::new();
             for full_prefix in parsed.common_prefixes {
                 let mut folder_name = full_prefix
                     .strip_prefix(&clean_prefix)
@@ -455,11 +457,44 @@ fn evaluate_gallery_object(
                     folder_name.pop();
                 }
                 if !folder_name.is_empty() {
-                    folders.push(serde_json::json!({
-                        "name": folder_name,
-                        "prefix": full_prefix
-                    }));
+                    folder_entries.push((folder_name, full_prefix));
                 }
+            }
+
+            let sub_checks: Vec<(String, String, bool)> = futures_util::stream::iter(folder_entries)
+                .map(|(fname, fprefix)| {
+                    let reg = bucket_region.clone();
+                    async move {
+                        let mut sq = BTreeMap::new();
+                        sq.insert("list-type".to_string(), "2".to_string());
+                        sq.insert("prefix".to_string(), fprefix.clone());
+                        sq.insert("delimiter".to_string(), "/".to_string());
+                        sq.insert("max-keys".to_string(), "1".to_string());
+                        let has_sub = match self
+                            .send_signed(p, Method::GET, Some(bucket), None, sq, Vec::new(), Vec::new(), Some(&reg))
+                            .await
+                        {
+                            Ok((st, _, b)) if st.is_success() => {
+                                let sxml = String::from_utf8_lossy(&b);
+                                !parse_list_v2_xml(&sxml).common_prefixes.is_empty()
+                            }
+                            _ => true,
+                        };
+                        (fname, fprefix, has_sub)
+                    }
+                })
+                .buffer_unordered(10)
+                .collect()
+                .await;
+
+            let mut sorted_folders = sub_checks;
+            sorted_folders.sort_by(|a, b| a.0.cmp(&b.0));
+            for (folder_name, full_prefix, has_sub) in sorted_folders {
+                folders.push(serde_json::json!({
+                    "name": folder_name,
+                    "prefix": full_prefix,
+                    "hasSubfolders": has_sub
+                }));
             }
         }
 
