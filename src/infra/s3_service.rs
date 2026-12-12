@@ -424,61 +424,95 @@ fn evaluate_gallery_object(
         let mut is_truncated: bool;
 
         if continuation_token.trim().is_empty() {
-            let mut q = BTreeMap::new();
-            q.insert("list-type".to_string(), "2".to_string());
-            q.insert("prefix".to_string(), clean_prefix.clone());
-            q.insert("delimiter".to_string(), "/".to_string());
-            q.insert("max-keys".to_string(), "1000".to_string());
-
-            let (status, _, bytes) = self
-                .send_signed(
-                    p,
-                    Method::GET,
-                    Some(bucket),
-                    None,
-                    q,
-                    Vec::new(),
-                    Vec::new(),
-                    Some(&bucket_region),
-                )
-                .await?;
-            let xml = String::from_utf8_lossy(&bytes);
-            if !status.is_success() {
-                return Err(extract_s3_error(&xml, status));
-            }
-            let parsed = parse_list_v2_xml(&xml);
             let mut folder_entries: Vec<(String, String)> = Vec::new();
-            for full_prefix in parsed.common_prefixes {
-                let mut folder_name = full_prefix
-                    .strip_prefix(&clean_prefix)
-                    .unwrap_or(&full_prefix)
-                    .to_string();
-                if folder_name.ends_with('/') {
-                    folder_name.pop();
+            let mut seen_prefixes = std::collections::HashSet::new();
+            let mut folder_tok: Option<String> = None;
+            let mut folder_pages = 0;
+
+            loop {
+                let mut q = BTreeMap::new();
+                q.insert("list-type".to_string(), "2".to_string());
+                q.insert("prefix".to_string(), clean_prefix.clone());
+                q.insert("delimiter".to_string(), "/".to_string());
+                q.insert("max-keys".to_string(), "1000".to_string());
+                if let Some(tok) = &folder_tok {
+                    q.insert("continuation-token".to_string(), tok.clone());
                 }
-                if !folder_name.is_empty() {
-                    folder_entries.push((folder_name, full_prefix));
+
+                let (status, _, bytes) = self
+                    .send_signed(
+                        p,
+                        Method::GET,
+                        Some(bucket),
+                        None,
+                        q,
+                        Vec::new(),
+                        Vec::new(),
+                        Some(&bucket_region),
+                    )
+                    .await?;
+                let xml = String::from_utf8_lossy(&bytes);
+                if !status.is_success() {
+                    return Err(extract_s3_error(&xml, status));
                 }
+                let parsed = parse_list_v2_xml(&xml);
+                for full_prefix in parsed.common_prefixes {
+                    let mut folder_name = full_prefix
+                        .strip_prefix(&clean_prefix)
+                        .unwrap_or(&full_prefix)
+                        .to_string();
+                    if folder_name.ends_with('/') {
+                        folder_name.pop();
+                    }
+                    if !folder_name.is_empty() && seen_prefixes.insert(full_prefix.clone()) {
+                        folder_entries.push((folder_name, full_prefix));
+                    }
+                }
+                folder_pages += 1;
+                if !parsed.is_truncated
+                    || parsed.next_continuation_token.is_none()
+                    || folder_pages >= 20
+                {
+                    break;
+                }
+                folder_tok = parsed.next_continuation_token;
             }
 
             let sub_checks: Vec<(String, String, bool)> = futures_util::stream::iter(folder_entries)
                 .map(|(fname, fprefix)| {
                     let reg = bucket_region.clone();
                     async move {
-                        let mut sq = BTreeMap::new();
-                        sq.insert("list-type".to_string(), "2".to_string());
-                        sq.insert("prefix".to_string(), fprefix.clone());
-                        sq.insert("delimiter".to_string(), "/".to_string());
-                        sq.insert("max-keys".to_string(), "1".to_string());
-                        let has_sub = match self
-                            .send_signed(p, Method::GET, Some(bucket), None, sq, Vec::new(), Vec::new(), Some(&reg))
-                            .await
-                        {
-                            Ok((st, _, b)) if st.is_success() => {
-                                let sxml = String::from_utf8_lossy(&b);
-                                !parse_list_v2_xml(&sxml).common_prefixes.is_empty()
+                        let mut sub_tok: Option<String> = None;
+                        let mut sub_pages = 0;
+                        let has_sub = loop {
+                            let mut sq = BTreeMap::new();
+                            sq.insert("list-type".to_string(), "2".to_string());
+                            sq.insert("prefix".to_string(), fprefix.clone());
+                            sq.insert("delimiter".to_string(), "/".to_string());
+                            // Use 1000 instead of 1: S3 counts Contents (e.g. 0-byte folder markers or files)
+                            // toward max-keys before CommonPrefixes, so max-keys=1 hides subfolders!
+                            sq.insert("max-keys".to_string(), "1000".to_string());
+                            if let Some(tok) = &sub_tok {
+                                sq.insert("continuation-token".to_string(), tok.clone());
                             }
-                            _ => true,
+                            match self
+                                .send_signed(p, Method::GET, Some(bucket), None, sq, Vec::new(), Vec::new(), Some(&reg))
+                                .await
+                            {
+                                Ok((st, _, b)) if st.is_success() => {
+                                    let sxml = String::from_utf8_lossy(&b);
+                                    let sp = parse_list_v2_xml(&sxml);
+                                    if !sp.common_prefixes.is_empty() {
+                                        break true;
+                                    }
+                                    sub_pages += 1;
+                                    if !sp.is_truncated || sp.next_continuation_token.is_none() || sub_pages >= 20 {
+                                        break false;
+                                    }
+                                    sub_tok = sp.next_continuation_token;
+                                }
+                                _ => break true,
+                            }
                         };
                         (fname, fprefix, has_sub)
                     }
