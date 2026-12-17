@@ -919,7 +919,7 @@ pub async fn execute_send_job(
                 &bot_id,
                 &chat_id,
                 &msg,
-                row_map,
+                row,
             )
             .await;
 

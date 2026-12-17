@@ -10,8 +10,9 @@ pub mod watchers;
 
 pub use schedules::run_telegram_schedule_now;
 pub use sender::{
-    schedule_telegram_retry_or_dlq, send_telegram_message_with_outcome,
-    SendOutcome, TelegramRateLimiter, TELEGRAM_QUEUE_KEY, TELEGRAM_RETRY_ZSET_KEY,
+    schedule_telegram_retry_or_dlq, send_telegram_message_with_markup,
+    send_telegram_message_with_outcome, SendOutcome, TelegramRateLimiter, TELEGRAM_QUEUE_KEY,
+    TELEGRAM_RETRY_ZSET_KEY,
 };
 pub use watchers::{execute_watcher_polling_cycle, row_to_watcher};
 
