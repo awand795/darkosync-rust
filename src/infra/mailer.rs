@@ -130,6 +130,50 @@ pub fn render_otp_email(
     otp: &str,
     expires_in: &str,
 ) -> (String, String) {
+    render_otp_email_with_purpose(
+        custom_subject,
+        custom_template,
+        app_name,
+        recipient_name,
+        to_email,
+        otp,
+        expires_in,
+        "Kode OTP Reset Kata Sandi",
+        "Gunakan kode OTP berikut untuk mereset kata sandi akun Anda:",
+    )
+}
+
+pub fn render_telegram_otp_email(
+    app_name: &str,
+    recipient_name: &str,
+    to_email: &str,
+    otp: &str,
+    expires_in: &str,
+) -> (String, String) {
+    render_otp_email_with_purpose(
+        Some("Kode OTP Verifikasi Telegram - {{app_name}}"),
+        None,
+        app_name,
+        recipient_name,
+        to_email,
+        otp,
+        expires_in,
+        "Verifikasi Email Bot Telegram",
+        "Gunakan kode OTP 6 digit berikut di Telegram untuk memverifikasi alamat email Anda:",
+    )
+}
+
+fn render_otp_email_with_purpose(
+    custom_subject: Option<&str>,
+    custom_template: Option<&str>,
+    app_name: &str,
+    recipient_name: &str,
+    to_email: &str,
+    otp: &str,
+    expires_in: &str,
+    default_heading: &str,
+    default_intro: &str,
+) -> (String, String) {
     let app = if app_name.trim().is_empty() { "Darkosync" } else { app_name.trim() };
     let name = if recipient_name.trim().is_empty() { to_email.split('@').next().unwrap_or("Pengguna") } else { recipient_name.trim() };
     let apply = |tpl: &str| -> String {
@@ -148,8 +192,8 @@ pub fn render_otp_email(
         apply(raw)
     } else {
         format!(
-            r#"<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head><body style="margin:0;padding:24px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#1e293b"><div style="max-width:560px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;box-shadow:0 4px 24px rgba(15,23,42,0.08)"><div style="background:linear-gradient(135deg,#0f172a,#12388f);padding:28px 32px;color:#ffffff"><div style="font-size:13px;opacity:0.85;letter-spacing:0.5px;text-transform:uppercase">{}</div><h1 style="margin:8px 0 0;font-size:22px;font-weight:700">Kode OTP Reset Kata Sandi</h1></div><div style="padding:32px"><p style="margin:0 0 16px;font-size:15px">Halo, <strong>{}</strong>!</p><p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#475569">Gunakan kode OTP berikut untuk mereset kata sandi akun Anda:</p><div style="border:2px dashed #12388f;background:#eff6ff;border-radius:12px;padding:20px;text-align:center;margin:24px 0"><div style="font-family:'Courier New',monospace;font-size:38px;font-weight:800;letter-spacing:8px;color:#0f172a">{}</div><div style="margin-top:8px;font-size:12px;color:#475569">Berlaku selama <strong>{}</strong></div></div><div style="background:#fefce8;border:1px solid #fde047;border-radius:10px;padding:12px 14px;font-size:12px;color:#854d0e"><strong>Peringatan Keamanan:</strong> Jangan bagikan kode OTP ini kepada siapa pun, termasuk pihak yang mengaku dari {}.</div></div><div style="background:#f8fafc;padding:16px 32px;text-align:center;font-size:12px;color:#94a3b8;border-top:1px solid #e2e8f0">&copy; {} — Email otomatis, mohon tidak membalas.</div></div></body></html>"#,
-            esc_html(app), esc_html(name), esc_html(otp), esc_html(expires_in), esc_html(app), esc_html(app)
+            r#"<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head><body style="margin:0;padding:24px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#1e293b"><div style="max-width:560px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;box-shadow:0 4px 24px rgba(15,23,42,0.08)"><div style="background:linear-gradient(135deg,#0f172a,#12388f);padding:28px 32px;color:#ffffff"><div style="font-size:13px;opacity:0.85;letter-spacing:0.5px;text-transform:uppercase">{}</div><h1 style="margin:8px 0 0;font-size:22px;font-weight:700">{}</h1></div><div style="padding:32px"><p style="margin:0 0 16px;font-size:15px">Halo, <strong>{}</strong>!</p><p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#475569">{}</p><div style="border:2px dashed #12388f;background:#eff6ff;border-radius:12px;padding:20px;text-align:center;margin:24px 0"><div style="font-family:'Courier New',monospace;font-size:38px;font-weight:800;letter-spacing:8px;color:#0f172a">{}</div><div style="margin-top:8px;font-size:12px;color:#475569">Berlaku selama <strong>{}</strong></div></div><div style="background:#fefce8;border:1px solid #fde047;border-radius:10px;padding:12px 14px;font-size:12px;color:#854d0e"><strong>Peringatan Keamanan:</strong> Jangan bagikan kode OTP ini kepada siapa pun, termasuk pihak yang mengaku dari {}.</div></div><div style="background:#f8fafc;padding:16px 32px;text-align:center;font-size:12px;color:#94a3b8;border-top:1px solid #e2e8f0">&copy; {} — Email otomatis, mohon tidak membalas.</div></div></body></html>"#,
+            esc_html(app), esc_html(default_heading), esc_html(name), esc_html(default_intro), esc_html(otp), esc_html(expires_in), esc_html(app), esc_html(app)
         )
     };
     (subject, body)

@@ -209,6 +209,18 @@ pub async fn send_telegram_chunk_raw(
     chunk: &str,
     max_attempts: usize,
 ) -> SendOutcome {
+    send_telegram_chunk_with_markup(http, limiter, bot_token, chat_id, chunk, None, max_attempts).await
+}
+
+pub async fn send_telegram_chunk_with_markup(
+    http: &reqwest::Client,
+    limiter: &TelegramRateLimiter,
+    bot_token: &str,
+    chat_id: &str,
+    chunk: &str,
+    reply_markup: Option<&Value>,
+    max_attempts: usize,
+) -> SendOutcome {
     let url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
     let mut use_parse_mode = detect_parse_mode(chunk);
 
@@ -220,6 +232,9 @@ pub async fn send_telegram_chunk_raw(
         });
         if let Some(pm) = use_parse_mode {
             payload["parse_mode"] = Value::String(pm.to_string());
+        }
+        if let Some(rm) = reply_markup {
+            payload["reply_markup"] = rm.clone();
         }
         match http.post(&url).json(&payload).send().await {
             Ok(resp) => {
@@ -274,13 +289,155 @@ pub async fn send_telegram_message_with_outcome(
     message: &str,
     max_attempts: usize,
 ) -> SendOutcome {
-    for chunk in chunk_telegram_message(message) {
-        let out = send_telegram_chunk_raw(http, limiter, bot_token, chat_id, &chunk, max_attempts).await;
+    send_telegram_message_with_markup(http, limiter, bot_token, chat_id, message, None, max_attempts).await
+}
+
+pub async fn send_telegram_message_with_markup(
+    http: &reqwest::Client,
+    limiter: &TelegramRateLimiter,
+    bot_token: &str,
+    chat_id: &str,
+    message: &str,
+    reply_markup: Option<&Value>,
+    max_attempts: usize,
+) -> SendOutcome {
+    let chunks = chunk_telegram_message(message);
+    let last_idx = chunks.len().saturating_sub(1);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let rm = if idx == last_idx { reply_markup } else { None };
+        let out = send_telegram_chunk_with_markup(http, limiter, bot_token, chat_id, chunk, rm, max_attempts).await;
         if out != SendOutcome::Success {
             return out;
         }
     }
     SendOutcome::Success
+}
+
+fn parse_json_col(row: &Map<String, Value>, keys: &[&str]) -> Option<Value> {
+    for key in keys {
+        if let Some((_, v)) = row.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            match v {
+                Value::Null => continue,
+                Value::String(s) => {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+                            return Some(parsed);
+                        }
+                    }
+                }
+                other => return Some(other.clone()),
+            }
+        }
+    }
+    None
+}
+
+pub async fn prepare_interactive_reply_markup(
+    pg: &PgPool,
+    bot_id: &str,
+    chat_id: &str,
+    recap_text: &str,
+    row_map: &Map<String, Value>,
+) -> Option<Value> {
+    let raw_buttons = parse_json_col(row_map, &["buttons", "reply_markup"])?;
+    let rows_val = if let Some(ik) = raw_buttons.get("inline_keyboard").and_then(|v| v.as_array()) {
+        ik.clone()
+    } else if let Some(arr) = raw_buttons.as_array() {
+        arr.clone()
+    } else {
+        return None;
+    };
+    if rows_val.is_empty() {
+        return None;
+    }
+
+    let raw_details = parse_json_col(row_map, &["button_details", "details"])
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let msg_token = Uuid::new_v4().to_string().replace('-', "");
+    let msg_token = &msg_token[..10];
+    let mut indexed_details = Map::new();
+    let mut keyboard_rows: Vec<Value> = Vec::new();
+    let mut btn_idx: usize = 0;
+
+    let mut build_btn = |obj: &Map<String, Value>| -> Option<Value> {
+        let text = obj.get("text").and_then(|v| v.as_str())?.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if let Some(url) = obj.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            return Some(json!({ "text": text, "url": url.trim() }));
+        }
+        let key = obj
+            .get("key")
+            .or_else(|| obj.get("detail_key"))
+            .or_else(|| obj.get("callback_data"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(text)
+            .trim();
+        let detail_text = raw_details
+            .get(key)
+            .or_else(|| raw_details.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v))
+            .and_then(|v| {
+                if let Some(s) = v.as_str() {
+                    Some(s.to_string())
+                } else {
+                    Some(v.to_string())
+                }
+            })
+            .unwrap_or_else(|| {
+                if key.eq_ignore_ascii_case("help") {
+                    "❓ <b>Panduan Notifikasi</b>\nKlik salah satu tombol perusahaan atau kategori pada pesan rekap untuk melihat daftar detail pengajuan yang masih pending.".to_string()
+                } else {
+                    format!("ℹ️ Tidak ada data detail untuk <b>{text}</b>.")
+                }
+            });
+        let idx_key = btn_idx.to_string();
+        indexed_details.insert(idx_key.clone(), Value::String(detail_text));
+        btn_idx += 1;
+        Some(json!({ "text": text, "callback_data": format!("d:{msg_token}:{idx_key}") }))
+    };
+
+    for item in &rows_val {
+        if let Some(row_arr) = item.as_array() {
+            let mut row_btns = Vec::new();
+            for b in row_arr {
+                if let Some(obj) = b.as_object() {
+                    if let Some(built) = build_btn(obj) {
+                        row_btns.push(built);
+                    }
+                }
+            }
+            if !row_btns.is_empty() {
+                keyboard_rows.push(Value::Array(row_btns));
+            }
+        } else if let Some(obj) = item.as_object() {
+            if let Some(built) = build_btn(obj) {
+                keyboard_rows.push(json!([built]));
+            }
+        }
+    }
+
+    if keyboard_rows.is_empty() {
+        return None;
+    }
+
+    let reply_markup = json!({ "inline_keyboard": keyboard_rows });
+    let _ = sqlx::query(
+        "INSERT INTO telegram_interactive_messages (id, bot_id, chat_id, recap_text, reply_markup_json, button_details_json) VALUES ($1,$2,$3,$4,$5,$6)",
+    )
+    .bind(msg_token)
+    .bind(bot_id)
+    .bind(chat_id)
+    .bind(recap_text)
+    .bind(reply_markup.to_string())
+    .bind(Value::Object(indexed_details).to_string())
+    .execute(pg)
+    .await;
+
+    Some(reply_markup)
 }
 
 pub async fn enqueue_telegram_task(
@@ -449,12 +606,35 @@ pub async fn resolve_recipient_targets(
     row_idx: usize,
 ) -> Vec<RecipientTarget> {
     let rows = sqlx::query(
-        "SELECT id, chat_id, COALESCE(first_name,'') || ' ' || COALESCE(last_name,'') AS full_name, phone_number FROM telegram_contacts WHERE bot_id = $1 AND is_active = TRUE",
+        "SELECT id, chat_id, COALESCE(first_name,'') || ' ' || COALESCE(last_name,'') AS full_name, phone_number, email, COALESCE(email_verified, FALSE) AS email_verified FROM telegram_contacts WHERE bot_id = $1 AND is_active = TRUE",
     )
     .bind(bot_id)
     .fetch_all(pg)
     .await
     .unwrap_or_default();
+
+    let find_contact_by_email = |needle: &str| -> Option<(String, String, String)> {
+        let t = needle.trim();
+        if t.is_empty() || !t.contains('@') {
+            return None;
+        }
+        for r in &rows {
+            let verified: bool = r.try_get("email_verified").unwrap_or(false);
+            if !verified {
+                continue;
+            }
+            let email: String = r.try_get::<Option<String>, _>("email").ok().flatten().unwrap_or_default();
+            if email.trim().eq_ignore_ascii_case(t) {
+                let cid: String = r.try_get("chat_id").unwrap_or_default();
+                let fname: String = r.try_get::<Option<String>, _>("full_name").ok().flatten().unwrap_or_default();
+                let phone: String = r.try_get::<Option<String>, _>("phone_number").ok().flatten().unwrap_or_default();
+                let disp = if fname.trim().is_empty() { email.clone() } else { fname.trim().to_string() };
+                let contact_label = if phone.trim().is_empty() { email } else { phone };
+                return Some((cid, disp, contact_label));
+            }
+        }
+        None
+    };
 
     let find_contact = |needle: &str| -> Option<(String, String, String)> {
         let t = needle.trim();
@@ -477,62 +657,125 @@ pub async fn resolve_recipient_targets(
     };
 
     if recipient_mode.eq_ignore_ascii_case("DYNAMIC_COLUMN") {
-        let raw_val = row
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(phone_col))
-            .map(|(_, v)| db_drivers::json_scalar_to_string(v))
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                row.iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("user_hp"))
-                    .map(|(_, v)| db_drivers::json_scalar_to_string(v))
-            })
-            .unwrap_or_default();
+        let extract_parts = |col: &str| -> Vec<String> {
+            row.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(col))
+                .map(|(_, v)| db_drivers::json_scalar_to_string(v))
+                .unwrap_or_default()
+                .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+
         let user_label = extract_row_user_label(row, row_idx);
-        let parts: Vec<String> = raw_val
-            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        if parts.is_empty() {
+        let mut first_unmatched: Option<String> = None;
+
+        // 1. Priority 1: user_email (must be verified in telegram_contacts)
+        let email_parts = extract_parts("user_email");
+        if !email_parts.is_empty() {
+            let mut matched = Vec::new();
+            for p in &email_parts {
+                if let Some((cid, cname, clabel)) = find_contact_by_email(p) {
+                    matched.push(RecipientTarget {
+                        chat_id: Some(cid),
+                        name: if cname.is_empty() { user_label.clone() } else { cname },
+                        phone: if clabel.is_empty() { p.clone() } else { clabel },
+                        error: None,
+                    });
+                } else if first_unmatched.is_none() {
+                    first_unmatched = Some(p.clone());
+                }
+            }
+            if !matched.is_empty() {
+                return matched;
+            }
+        }
+
+        // 2. Priority 2: user_chat_id (fallback if user_email empty or not found)
+        let chat_id_parts = extract_parts("user_chat_id");
+        if !chat_id_parts.is_empty() {
+            let mut matched = Vec::new();
+            for p in &chat_id_parts {
+                if let Some((cid, cname, cphone)) = find_contact(p) {
+                    matched.push(RecipientTarget {
+                        chat_id: Some(cid),
+                        name: if cname.is_empty() { user_label.clone() } else { cname },
+                        phone: if cphone.is_empty() { p.clone() } else { cphone },
+                        error: None,
+                    });
+                } else if p.starts_with('@')
+                    || (p.starts_with('-') && p[1..].chars().all(|c| c.is_ascii_digit()))
+                    || p.chars().all(|c| c.is_ascii_digit())
+                {
+                    matched.push(RecipientTarget {
+                        chat_id: Some(p.clone()),
+                        name: user_label.clone(),
+                        phone: p.clone(),
+                        error: None,
+                    });
+                } else if first_unmatched.is_none() {
+                    first_unmatched = Some(p.clone());
+                }
+            }
+            if !matched.is_empty() {
+                return matched;
+            }
+        }
+
+        // 3. Priority 3: user_hp (and fallback nomor_hp / phone_col)
+        let mut hp_parts = extract_parts("user_hp");
+        if hp_parts.is_empty() {
+            hp_parts = extract_parts("nomor_hp");
+        }
+        if hp_parts.is_empty() && !phone_col.trim().is_empty() {
+            hp_parts = extract_parts(phone_col);
+        }
+        if !hp_parts.is_empty() {
+            let mut matched = Vec::new();
+            for p in &hp_parts {
+                if let Some((cid, cname, cphone)) = find_contact(p) {
+                    matched.push(RecipientTarget {
+                        chat_id: Some(cid),
+                        name: if cname.is_empty() { user_label.clone() } else { cname },
+                        phone: if cphone.is_empty() { p.clone() } else { cphone },
+                        error: None,
+                    });
+                } else if p.starts_with('@')
+                    || (p.starts_with('-') && p[1..].chars().all(|c| c.is_ascii_digit()))
+                    || (p.chars().all(|c| c.is_ascii_digit()) && !looks_like_phone_number(p))
+                {
+                    matched.push(RecipientTarget {
+                        chat_id: Some(p.clone()),
+                        name: user_label.clone(),
+                        phone: p.clone(),
+                        error: None,
+                    });
+                } else if first_unmatched.is_none() {
+                    first_unmatched = Some(p.clone());
+                }
+            }
+            if !matched.is_empty() {
+                return matched;
+            }
+        }
+
+        if let Some(unmatched_val) = first_unmatched {
             return vec![RecipientTarget {
                 chat_id: None,
                 name: user_label,
-                phone: "-".into(),
-                error: Some("Nomor HP kosong di data view".into()),
+                phone: unmatched_val,
+                error: Some("Belum verifikasi email / klik START pada bot Telegram ini".into()),
             }];
         }
-        return parts
-            .into_iter()
-            .map(|p| {
-                if let Some((cid, cname, cphone)) = find_contact(&p) {
-                    RecipientTarget {
-                        chat_id: Some(cid),
-                        name: if cname.is_empty() { user_label.clone() } else { cname },
-                        phone: if cphone.is_empty() { p } else { cphone },
-                        error: None,
-                    }
-                } else if p.starts_with('@')
-                    || (p.starts_with('-') && p[1..].chars().all(|c| c.is_ascii_digit()))
-                    || (p.chars().all(|c| c.is_ascii_digit()) && !looks_like_phone_number(&p))
-                {
-                    RecipientTarget {
-                        chat_id: Some(p.clone()),
-                        name: user_label.clone(),
-                        phone: p,
-                        error: None,
-                    }
-                } else {
-                    RecipientTarget {
-                        chat_id: None,
-                        name: user_label.clone(),
-                        phone: p,
-                        error: Some("Belum klik START pada bot Telegram ini".into()),
-                    }
-                }
-            })
-            .collect();
+
+        return vec![RecipientTarget {
+            chat_id: None,
+            name: user_label,
+            phone: "-".into(),
+            error: Some("Kolom penerima (user_email / user_chat_id / user_hp) kosong di data view".into()),
+        }];
     }
 
     if master_ids.is_empty() {
@@ -671,9 +914,18 @@ pub async fn execute_send_job(
                 continue;
             };
 
+            let reply_markup = prepare_interactive_reply_markup(
+                pg,
+                &bot_id,
+                &chat_id,
+                &msg,
+                row_map,
+            )
+            .await;
+
             let mut queued = false;
             if let Some(rc) = redis {
-                let task = json!({
+                let mut task = json!({
                     "id": Uuid::new_v4().to_string(),
                     "botToken": bot_token,
                     "chatId": chat_id,
@@ -689,6 +941,9 @@ pub async fn execute_send_job(
                     "round": 0,
                     "queuedAt": Utc::now().to_rfc3339(),
                 });
+                if let Some(rm) = &reply_markup {
+                    task["replyMarkup"] = rm.clone();
+                }
                 queued = enqueue_telegram_task(rc, &task).await;
             }
             if queued {
@@ -702,7 +957,7 @@ pub async fn execute_send_job(
                     "error": null
                 }));
             } else {
-                match send_telegram_message_with_outcome(http, limiter, &bot_token, &chat_id, &msg, 3).await {
+                match send_telegram_message_with_markup(http, limiter, &bot_token, &chat_id, &msg, reply_markup.as_ref(), 3).await {
                     SendOutcome::Success => {
                         sent += 1;
                         let det = format!("Terkirim ke Telegram (chat_id: {chat_id})");

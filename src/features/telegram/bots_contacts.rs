@@ -39,6 +39,8 @@ pub fn row_to_contact(r: &sqlx::postgres::PgRow) -> Value {
         "botId": r.try_get::<String, _>("bot_id").unwrap_or_default(),
         "chatId": r.try_get::<String, _>("chat_id").unwrap_or_default(),
         "phoneNumber": r.try_get::<Option<String>, _>("phone_number").ok().flatten(),
+        "email": r.try_get::<Option<String>, _>("email").ok().flatten(),
+        "emailVerified": r.try_get::<Option<bool>, _>("email_verified").ok().flatten().unwrap_or(false),
         "firstName": r.try_get::<Option<String>, _>("first_name").ok().flatten(),
         "lastName": r.try_get::<Option<String>, _>("last_name").ok().flatten(),
         "username": r.try_get::<Option<String>, _>("username").ok().flatten(),
@@ -179,12 +181,16 @@ pub(super) async fn upsert_contact(State(state): State<AppState>, Json(body): Js
     }
     let id = body["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| Uuid::new_v4().to_string());
     let active = body["active"].as_bool().unwrap_or(true);
+    let email_opt = body["email"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_lowercase());
+    let email_verified = email_opt.is_some();
     match sqlx::query(
         r#"
-        INSERT INTO telegram_contacts (id, bot_id, chat_id, phone_number, first_name, last_name, username, is_active, registered_at, updated_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+        INSERT INTO telegram_contacts (id, bot_id, chat_id, phone_number, email, email_verified, first_name, last_name, username, is_active, registered_at, updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
         ON CONFLICT (bot_id, chat_id) DO UPDATE SET
             phone_number = COALESCE(EXCLUDED.phone_number, telegram_contacts.phone_number),
+            email = COALESCE(EXCLUDED.email, telegram_contacts.email),
+            email_verified = CASE WHEN EXCLUDED.email IS NOT NULL THEN TRUE ELSE telegram_contacts.email_verified END,
             first_name = COALESCE(EXCLUDED.first_name, telegram_contacts.first_name),
             last_name = COALESCE(EXCLUDED.last_name, telegram_contacts.last_name),
             username = COALESCE(EXCLUDED.username, telegram_contacts.username),
@@ -196,6 +202,8 @@ pub(super) async fn upsert_contact(State(state): State<AppState>, Json(body): Js
     .bind(bot_id)
     .bind(chat_id)
     .bind(body["phoneNumber"].as_str())
+    .bind(&email_opt)
+    .bind(email_verified)
     .bind(body["firstName"].as_str())
     .bind(body["lastName"].as_str())
     .bind(body["username"].as_str())
@@ -209,11 +217,13 @@ pub(super) async fn upsert_contact(State(state): State<AppState>, Json(body): Js
 }
 
 pub(super) async fn update_contact(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    let email_opt = body["email"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_lowercase());
     match sqlx::query(
-        "UPDATE telegram_contacts SET phone_number=$2, first_name=$3, last_name=$4, updated_at=CURRENT_TIMESTAMP WHERE id=$1 RETURNING *",
+        "UPDATE telegram_contacts SET phone_number=$2, email=COALESCE($3, email), email_verified=CASE WHEN $3 IS NOT NULL THEN TRUE ELSE email_verified END, first_name=$4, last_name=$5, updated_at=CURRENT_TIMESTAMP WHERE id=$1 RETURNING *",
     )
     .bind(&id)
     .bind(body["phoneNumber"].as_str())
+    .bind(&email_opt)
     .bind(body["firstName"].as_str())
     .bind(body["lastName"].as_str())
     .fetch_optional(&state.pg)

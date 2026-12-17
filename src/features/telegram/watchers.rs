@@ -281,7 +281,15 @@ pub async fn execute_watcher_polling_cycle(state: &AppState, id: &str, manual: b
                 insert_telegram_log(&state.pg, &exec_id, Some(&w.id), Some(&sched_label), &w.bot_id, &bot_name, &w.watcher_type, 1, 0, 1, "GAGAL", &err_msg, &t.name, &t.phone, &msg).await;
                 continue;
             };
-            let task = json!({
+            let reply_markup = crate::features::telegram::sender::prepare_interactive_reply_markup(
+                &state.pg,
+                &w.bot_id,
+                &cid,
+                &msg,
+                row_map,
+            )
+            .await;
+            let mut task = json!({
                 "id": Uuid::new_v4().to_string(),
                 "executionId": exec_id,
                 "botToken": bot_token,
@@ -296,11 +304,14 @@ pub async fn execute_watcher_polling_cycle(state: &AppState, id: &str, manual: b
                 "recipientPhone": t.phone,
                 "round": 0,
             });
+            if let Some(rm) = &reply_markup {
+                task["replyMarkup"] = rm.clone();
+            }
             if state.config.scheduling_enabled && enqueue_telegram_task(&state.redis, &task).await {
                 sent += 1;
                 row_sent_any = true;
             } else {
-                match send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, &bot_token, &cid, &msg, 3).await {
+                match crate::features::telegram::sender::send_telegram_message_with_markup(&state.http, &state.tg_rate_limiter, &bot_token, &cid, &msg, reply_markup.as_ref(), 3).await {
                     SendOutcome::Success => {
                         sent += 1;
                         row_sent_any = true;

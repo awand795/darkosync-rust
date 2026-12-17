@@ -675,6 +675,28 @@ async fn init_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
         )
         "#,
         "CREATE INDEX IF NOT EXISTS idx_s3_sync_cp_job_status ON s3_sync_checkpoints (job_id, status)",
+        "ALTER TABLE telegram_contacts ADD COLUMN IF NOT EXISTS email VARCHAR(255)",
+        "ALTER TABLE telegram_contacts ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE telegram_contacts ADD COLUMN IF NOT EXISTS email_otp VARCHAR(16)",
+        "ALTER TABLE telegram_contacts ADD COLUMN IF NOT EXISTS email_otp_expires_at TIMESTAMP",
+        "ALTER TABLE telegram_contacts ADD COLUMN IF NOT EXISTS email_otp_last_sent_at TIMESTAMP",
+        "ALTER TABLE telegram_contacts ADD COLUMN IF NOT EXISTS email_otp_resend_count INT DEFAULT 0",
+        "ALTER TABLE telegram_contacts ADD COLUMN IF NOT EXISTS email_otp_window_start TIMESTAMP",
+        "ALTER TABLE telegram_contacts ADD COLUMN IF NOT EXISTS reg_state VARCHAR(64)",
+        "ALTER TABLE telegram_contacts ADD COLUMN IF NOT EXISTS language VARCHAR(10) DEFAULT 'id'",
+        "CREATE INDEX IF NOT EXISTS idx_telegram_contacts_bot_email ON telegram_contacts (bot_id, LOWER(email))",
+        r#"
+        CREATE TABLE IF NOT EXISTS telegram_interactive_messages (
+            id VARCHAR(64) PRIMARY KEY,
+            bot_id VARCHAR(255) NOT NULL,
+            chat_id VARCHAR(255) NOT NULL,
+            telegram_message_id BIGINT,
+            recap_text TEXT NOT NULL,
+            reply_markup_json TEXT NOT NULL,
+            button_details_json TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        "#,
     ];
 
     for stmt in ddl_statements {

@@ -8,7 +8,8 @@ use crate::features::schedulers::{
     TRIGGER_DLQ_KEY, TRIGGER_RETRY_ZSET_KEY,
 };
 use crate::features::telegram::{
-    schedule_telegram_retry_or_dlq, send_telegram_message_with_outcome, SendOutcome,
+    schedule_telegram_retry_or_dlq, send_telegram_message_with_markup,
+    send_telegram_message_with_outcome, SendOutcome,
     TELEGRAM_QUEUE_KEY, TELEGRAM_RETRY_ZSET_KEY,
 };
 use crate::features::webhooks::{
@@ -179,7 +180,8 @@ pub(super) async fn telegram_queue_loop(state: AppState) {
             if tok.is_empty() || cid.is_empty() {
                 continue;
             }
-            match send_telegram_message_with_outcome(&state.http, &state.tg_rate_limiter, tok, cid, msg, 5).await {
+            let reply_markup = task.get("replyMarkup").filter(|v| !v.is_null());
+            match send_telegram_message_with_markup(&state.http, &state.tg_rate_limiter, tok, cid, msg, reply_markup, 5).await {
                 SendOutcome::Success => {
                     let det = format!("Terkirim ke Telegram (chat_id: {cid})");
                     record_tg_worker_log(&state.pg, &task, "BERHASIL", &det).await;
