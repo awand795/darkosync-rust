@@ -201,17 +201,6 @@ pub fn detect_parse_mode(text: &str) -> Option<&'static str> {
     }
 }
 
-pub async fn send_telegram_chunk_raw(
-    http: &reqwest::Client,
-    limiter: &TelegramRateLimiter,
-    bot_token: &str,
-    chat_id: &str,
-    chunk: &str,
-    max_attempts: usize,
-) -> SendOutcome {
-    send_telegram_chunk_with_markup(http, limiter, bot_token, chat_id, chunk, None, max_attempts).await
-}
-
 pub async fn send_telegram_chunk_with_markup(
     http: &reqwest::Client,
     limiter: &TelegramRateLimiter,

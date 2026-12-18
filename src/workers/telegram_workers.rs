@@ -1,10 +1,13 @@
+use axum::{extract::{Path, State}, http::StatusCode, response::IntoResponse, Json};
 use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
 use rand::Rng;
 use serde_json::{json, Map, Value};
 use sqlx::postgres::PgListener;
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::features::telegram::sender::{
@@ -390,369 +393,90 @@ async fn handle_interactive_callback(
     }
 }
 
-pub(super) async fn telegram_polling_loop(state: AppState) {
-    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-    let mut offsets: HashMap<String, i64> = HashMap::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut commands_synced: HashSet<String> = HashSet::new();
+static WEBHOOK_SEEN: OnceLock<Arc<Mutex<HashSet<String>>>> = OnceLock::new();
 
-    loop {
-        let bots = sqlx::query("SELECT id, name, bot_token FROM telegram_bot_configs WHERE is_polling_active = TRUE")
-            .fetch_all(&state.pg)
-            .await
-            .unwrap_or_default();
-        for b in &bots {
-            let bot_id: String = b.try_get("id").unwrap_or_default();
-            let bot_name: String = b
-                .try_get::<Option<String>, _>("name")
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Darkosync".into());
-            let bot_token: String = b.try_get("bot_token").unwrap_or_default();
-            if commands_synced.insert(format!("{bot_id}:{bot_token}")) {
-                sync_bot_commands(&state.http, &bot_token).await;
+fn webhook_seen_cache() -> Arc<Mutex<HashSet<String>>> {
+    WEBHOOK_SEEN
+        .get_or_init(|| Arc::new(Mutex::new(HashSet::new())))
+        .clone()
+}
+
+async fn mark_seen(seen: &Arc<Mutex<HashSet<String>>>, key: String) -> bool {
+    let mut g = seen.lock().await;
+    if g.len() > 4000 {
+        g.clear();
+    }
+    g.insert(key)
+}
+
+pub async fn telegram_webhook_handler(
+    State(state): State<AppState>,
+    Path(bot_id): Path<String>,
+    Json(upd): Json<Value>,
+) -> impl IntoResponse {
+    let row = sqlx::query(
+        "SELECT name, bot_token, is_polling_active FROM telegram_bot_configs WHERE id = $1 LIMIT 1",
+    )
+    .bind(&bot_id)
+    .fetch_optional(&state.pg)
+    .await
+    .ok()
+    .flatten();
+
+    let Some(b) = row else {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    };
+    let active: bool = b.try_get("is_polling_active").unwrap_or(true);
+    if !active {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    }
+    let bot_name: String = b
+        .try_get::<Option<String>, _>("name")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Darkosync".into());
+    let bot_token: String = b.try_get("bot_token").unwrap_or_default();
+    if bot_token.trim().is_empty() {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    }
+
+    let seen = webhook_seen_cache();
+    tokio::spawn(async move {
+        process_telegram_update(&state, &bot_id, &bot_name, &bot_token, &upd, &seen).await;
+    });
+
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
+async fn process_telegram_update(
+    state: &AppState,
+    bot_id: &str,
+    bot_name: &str,
+    bot_token: &str,
+    upd: &Value,
+    seen: &Arc<Mutex<HashSet<String>>>,
+) {
+    // Handle inline button callbacks
+    if upd["callback_query"].is_object() {
+        let cq = &upd["callback_query"];
+        let cq_id = cq["id"].as_str().unwrap_or("");
+        let data = cq["data"].as_str().unwrap_or("");
+        let chat_id = cq["message"]["chat"]["id"].as_i64().map(|n| n.to_string()).unwrap_or_default();
+        let cq_msg_id = cq["message"]["message_id"].as_i64().unwrap_or(0);
+        let dedup = format!("{bot_id}:cq:{cq_id}");
+        if !cq_id.is_empty() && mark_seen(seen, dedup).await && !chat_id.is_empty() {
+            send_tg_json(&state.http, bot_token, "answerCallbackQuery", &json!({ "callback_query_id": cq_id })).await;
+            if data.starts_with("d:") || data.starts_with("b:") {
+                handle_interactive_callback(state, bot_token, bot_id, &chat_id, cq_msg_id, data).await;
+                return;
             }
-            let off = offsets.get(&bot_id).copied().unwrap_or(0);
-            let url = format!("https://api.telegram.org/bot{bot_token}/getUpdates?offset={off}&limit=30&timeout=2");
-            let Ok(resp) = state.http.get(&url).send().await else { continue };
-            let Ok(val) = resp.json::<Value>().await else { continue };
-            let Some(updates) = val["result"].as_array() else { continue };
-
-            for upd in updates {
-                if let Some(uid) = upd["update_id"].as_i64() {
-                    offsets.insert(bot_id.clone(), uid + 1);
-                }
-
-                // Handle inline button callbacks
-                if upd["callback_query"].is_object() {
-                    let cq = &upd["callback_query"];
-                    let cq_id = cq["id"].as_str().unwrap_or("");
-                    let data = cq["data"].as_str().unwrap_or("");
-                    let chat_id = cq["message"]["chat"]["id"].as_i64().map(|n| n.to_string()).unwrap_or_default();
-                    let cq_msg_id = cq["message"]["message_id"].as_i64().unwrap_or(0);
-                    let dedup = format!("{bot_id}:cq:{cq_id}");
-                    if !cq_id.is_empty() && seen.insert(dedup) && !chat_id.is_empty() {
-                        send_tg_json(&state.http, &bot_token, "answerCallbackQuery", &json!({ "callback_query_id": cq_id })).await;
-                        if data.starts_with("d:") || data.starts_with("b:") {
-                            handle_interactive_callback(&state, &bot_token, &bot_id, &chat_id, cq_msg_id, data).await;
-                            continue;
-                        }
-                        match data {
-                            "resend_otp" => {
-                                let _ = sqlx::query(
-                                    "UPDATE telegram_contacts SET reg_state = 'AWAITING_RESEND_EMAIL', updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
-                                )
-                                .bind(&bot_id)
-                                .bind(&chat_id)
-                                .execute(&state.pg)
-                                .await;
-                                let reply = json!({
-                                    "chat_id": chat_id,
-                                    "text": "🔄 <b>Kirim Ulang Kode OTP</b>\nSilakan ketik ulang alamat <b>email</b> Anda untuk menerima kode OTP baru:",
-                                    "parse_mode": "HTML"
-                                });
-                                send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                            }
-                            "change_email" => {
-                                let _ = sqlx::query(
-                                    "UPDATE telegram_contacts SET reg_state = 'AWAITING_EMAIL', updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
-                                )
-                                .bind(&bot_id)
-                                .bind(&chat_id)
-                                .execute(&state.pg)
-                                .await;
-                                let reply = json!({
-                                    "chat_id": chat_id,
-                                    "text": "📧 Silakan ketik alamat <b>email</b> baru Anda:",
-                                    "parse_mode": "HTML"
-                                });
-                                send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                            }
-                            "share_contact_yes" => {
-                                let reply = json!({
-                                    "chat_id": chat_id,
-                                    "text": "📱 Silakan tekan tombol di bawah untuk membagikan nomor HP Anda:",
-                                    "parse_mode": "HTML",
-                                    "reply_markup": {
-                                        "keyboard": [[{ "text": "📱 Bagikan Nomor HP Saya", "request_contact": true }]],
-                                        "resize_keyboard": true,
-                                        "one_time_keyboard": true
-                                    }
-                                });
-                                send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                            }
-                            "share_contact_no" => {
-                                let reply = json!({
-                                    "chat_id": chat_id,
-                                    "text": "👍 Baik, akun Telegram Anda tetap terverifikasi menggunakan email tanpa nomor HP.",
-                                    "parse_mode": "HTML",
-                                    "reply_markup": { "remove_keyboard": true }
-                                });
-                                send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                            }
-                            "toggle_active" => {
-                                let _ = sqlx::query(
-                                    "UPDATE telegram_contacts SET is_active = NOT COALESCE(is_active, TRUE), updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
-                                )
-                                .bind(&bot_id)
-                                .bind(&chat_id)
-                                .execute(&state.pg)
-                                .await;
-                                let (txt, mk) = build_setting_message(&state.pg, &bot_id, &chat_id, &bot_name).await;
-                                let payload = json!({
-                                    "chat_id": chat_id,
-                                    "message_id": cq_msg_id,
-                                    "text": txt,
-                                    "parse_mode": "HTML",
-                                    "reply_markup": mk
-                                });
-                                send_tg_json(&state.http, &bot_token, "editMessageText", &payload).await;
-                            }
-                            "open_language" => {
-                                let payload = json!({
-                                    "chat_id": chat_id,
-                                    "message_id": cq_msg_id,
-                                    "text": "🌐 <b>Pilih Bahasa / Choose Language</b>",
-                                    "parse_mode": "HTML",
-                                    "reply_markup": {
-                                        "inline_keyboard": [[
-                                            { "text": "🇮🇩 Bahasa Indonesia", "callback_data": "set_lang_id" },
-                                            { "text": "🇺🇸 English", "callback_data": "set_lang_en" }
-                                        ]]
-                                    }
-                                });
-                                send_tg_json(&state.http, &bot_token, "editMessageText", &payload).await;
-                            }
-                            "set_lang_id" | "set_lang_en" => {
-                                let new_lang = if data == "set_lang_en" { "en" } else { "id" };
-                                let _ = sqlx::query(
-                                    "UPDATE telegram_contacts SET language = $3, updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
-                                )
-                                .bind(&bot_id)
-                                .bind(&chat_id)
-                                .bind(new_lang)
-                                .execute(&state.pg)
-                                .await;
-                                let msg_txt = if new_lang == "en" {
-                                    "✅ Language has been set to <b>English</b>."
-                                } else {
-                                    "✅ Bahasa telah diubah ke <b>Bahasa Indonesia</b>."
-                                };
-                                let payload = json!({
-                                    "chat_id": chat_id,
-                                    "message_id": cq_msg_id,
-                                    "text": msg_txt,
-                                    "parse_mode": "HTML"
-                                });
-                                send_tg_json(&state.http, &bot_token, "editMessageText", &payload).await;
-                            }
-                            "ask_unregister" => {
-                                let lang = get_contact_lang(&state.pg, &bot_id, &chat_id).await;
-                                let payload = json!({
-                                    "chat_id": chat_id,
-                                    "message_id": cq_msg_id,
-                                    "text": if lang == "en" {
-                                        "⚠️ <b>Confirm Unregister</b>\nAre you sure you want to unregister and stop receiving notifications from this bot?"
-                                    } else {
-                                        "⚠️ <b>Konfirmasi Unregister</b>\nApakah Anda yakin ingin menghapus registrasi dan berhenti menerima notifikasi dari bot ini?"
-                                    },
-                                    "parse_mode": "HTML",
-                                    "reply_markup": {
-                                        "inline_keyboard": [[
-                                            { "text": if lang == "en" { "✅ Yes, Unregister" } else { "✅ Ya, Hapus" }, "callback_data": "confirm_unregister" },
-                                            { "text": if lang == "en" { "❌ Cancel" } else { "❌ Batal" }, "callback_data": "cancel_unregister" }
-                                        ]]
-                                    }
-                                });
-                                send_tg_json(&state.http, &bot_token, "editMessageText", &payload).await;
-                            }
-                            "confirm_unregister" => {
-                                let lang = get_contact_lang(&state.pg, &bot_id, &chat_id).await;
-                                let _ = sqlx::query(
-                                    "UPDATE telegram_contacts SET is_active = FALSE, email_verified = FALSE, email = NULL, phone_number = NULL, reg_state = NULL, updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
-                                )
-                                .bind(&bot_id)
-                                .bind(&chat_id)
-                                .execute(&state.pg)
-                                .await;
-                                let payload = json!({
-                                    "chat_id": chat_id,
-                                    "message_id": cq_msg_id,
-                                    "text": if lang == "en" {
-                                        "👋 <b>Unregistered.</b>\nYour account has been deactivated. Send /start anytime to register again."
-                                    } else {
-                                        "👋 <b>Registrasi Dihapus.</b>\nAkun Anda telah dinonaktifkan. Ketik /start kapan saja jika ingin mendaftar kembali."
-                                    },
-                                    "parse_mode": "HTML"
-                                });
-                                send_tg_json(&state.http, &bot_token, "editMessageText", &payload).await;
-                            }
-                            "cancel_unregister" => {
-                                let lang = get_contact_lang(&state.pg, &bot_id, &chat_id).await;
-                                let payload = json!({
-                                    "chat_id": chat_id,
-                                    "message_id": cq_msg_id,
-                                    "text": if lang == "en" { "👍 Cancelled. Your notification registration remains active." } else { "👍 Dibatalkan. Registrasi notifikasi Anda tetap aktif." },
-                                    "parse_mode": "HTML"
-                                });
-                                send_tg_json(&state.http, &bot_token, "editMessageText", &payload).await;
-                            }
-                            _ => {}
-                        }
-                    }
-                    continue;
-                }
-
-                let msg = &upd["message"];
-                if !msg.is_object() {
-                    continue;
-                }
-                let msg_id = msg["message_id"].as_i64().unwrap_or(0);
-                let chat_id = msg["chat"]["id"].as_i64().map(|n| n.to_string()).unwrap_or_default();
-                if chat_id.is_empty() {
-                    continue;
-                }
-                let dedup = format!("{bot_id}:{chat_id}:{msg_id}");
-                if !seen.insert(dedup) {
-                    continue;
-                }
-                if seen.len() > 2000 {
-                    seen.clear();
-                }
-
-                let fname = msg["from"]["first_name"].as_str().unwrap_or("");
-                let lname = msg["from"]["last_name"].as_str().unwrap_or("");
-                let uname = msg["from"]["username"].as_str().unwrap_or("");
-                let text = msg["text"].as_str().unwrap_or("").trim();
-                let esc = crate::features::core::notifications::escape_html;
-
-                // 1. Contact shared via Telegram button (optional step after verified)
-                if let Some(raw_phone) = msg["contact"]["phone_number"].as_str() {
-                    let phone = normalize_phone_id(raw_phone);
-                    if !phone.is_empty() {
-                        let cid_uuid = Uuid::new_v4().to_string();
-                        let _ = sqlx::query(
-                            r#"
-                            INSERT INTO telegram_contacts (id, bot_id, chat_id, phone_number, first_name, last_name, username, is_active)
-                            VALUES ($1,$2,$3,$4,$5,$6,$7,TRUE)
-                            ON CONFLICT (bot_id, chat_id) DO UPDATE SET
-                                phone_number = EXCLUDED.phone_number, first_name = EXCLUDED.first_name,
-                                last_name = EXCLUDED.last_name, username = EXCLUDED.username, is_active = TRUE, updated_at = CURRENT_TIMESTAMP
-                            "#,
-                        )
-                        .bind(&cid_uuid)
-                        .bind(&bot_id)
-                        .bind(&chat_id)
-                        .bind(&phone)
-                        .bind(fname)
-                        .bind(lname)
-                        .bind(uname)
-                        .execute(&state.pg)
-                        .await;
-
-                        let reply = json!({
-                            "chat_id": chat_id,
-                            "text": format!("✅ <b>Nomor HP Berhasil Disimpan!</b>\nNomor <code>{phone}</code> berhasil ditautkan ke <b>{}</b>.", esc(&bot_name)),
-                            "parse_mode": "HTML",
-                            "reply_markup": { "remove_keyboard": true }
-                        });
-                        send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                    }
-                    continue;
-                }
-
-                // 2. /start command
-                if text.starts_with("/start") {
-                    let existing = sqlx::query(
-                        "SELECT email, COALESCE(email_verified, FALSE) AS email_verified, phone_number FROM telegram_contacts WHERE bot_id = $1 AND chat_id = $2 LIMIT 1",
-                    )
-                    .bind(&bot_id)
-                    .bind(&chat_id)
-                    .fetch_optional(&state.pg)
-                    .await
-                    .ok()
-                    .flatten();
-
-                    let is_verified = existing
-                        .as_ref()
-                        .and_then(|r| r.try_get::<bool, _>("email_verified").ok())
-                        .unwrap_or(false);
-                    let existing_email = existing
-                        .as_ref()
-                        .and_then(|r| r.try_get::<Option<String>, _>("email").ok().flatten())
-                        .filter(|s| !s.trim().is_empty());
-
-                    if is_verified {
-                        if let Some(em) = existing_email {
-                            let greet_name = if fname.trim().is_empty() { "Anda".to_string() } else { esc(fname.trim()) };
-                            let phone_line = existing
-                                .as_ref()
-                                .and_then(|r| r.try_get::<Option<String>, _>("phone_number").ok().flatten())
-                                .filter(|s| !s.trim().is_empty())
-                                .map(|p| format!("\n📱 Nomor HP: <code>{}</code>", esc(&p)))
-                                .unwrap_or_default();
-                            let reply = json!({
-                                "chat_id": chat_id,
-                                "text": format!(
-                                    "✅ <b>Akun Anda Sudah Terverifikasi!</b>\nHalo <b>{greet_name}</b>, akun Telegram Anda sudah terhubung ke <b>{}</b>.\n📧 Email: <code>{}</code>{phone_line}",
-                                    esc(&bot_name),
-                                    esc(&em)
-                                ),
-                                "parse_mode": "HTML",
-                                "reply_markup": {
-                                    "inline_keyboard": [
-                                        [{ "text": "📱 Bagikan / Perbarui Nomor HP", "callback_data": "share_contact_yes" }],
-                                        [{ "text": "📧 Ganti Email", "callback_data": "change_email" }]
-                                    ]
-                                }
-                            });
-                            send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                            continue;
-                        }
-                    }
-
-                    let cid_uuid = Uuid::new_v4().to_string();
-                    let _ = sqlx::query(
-                        r#"
-                        INSERT INTO telegram_contacts (id, bot_id, chat_id, reg_state, first_name, last_name, username, is_active)
-                        VALUES ($1,$2,$3,'AWAITING_EMAIL',$4,$5,$6,TRUE)
-                        ON CONFLICT (bot_id, chat_id) DO UPDATE SET
-                            reg_state = 'AWAITING_EMAIL',
-                            first_name = EXCLUDED.first_name,
-                            last_name = EXCLUDED.last_name,
-                            username = EXCLUDED.username,
-                            updated_at = CURRENT_TIMESTAMP
-                        "#,
-                    )
-                    .bind(&cid_uuid)
-                    .bind(&bot_id)
-                    .bind(&chat_id)
-                    .bind(fname)
-                    .bind(lname)
-                    .bind(uname)
-                    .execute(&state.pg)
-                    .await;
-
-                    let reply = json!({
-                        "chat_id": chat_id,
-                        "text": format!(
-                            "👋 <b>Halo!</b>\nSelamat datang di <b>{}</b>.\nSilakan ketik <b>alamat email</b> Anda untuk mendapatkan kode OTP verifikasi (6 digit):",
-                            esc(&bot_name)
-                        ),
-                        "parse_mode": "HTML",
-                        "reply_markup": { "remove_keyboard": true }
-                    });
-                    send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                    continue;
-                }
-
-                // 3. /resend, /setting, /language (/languange), /unregister, /help commands
-                if text.starts_with("/resend") {
+            match data {
+                "resend_otp" => {
                     let _ = sqlx::query(
                         "UPDATE telegram_contacts SET reg_state = 'AWAITING_RESEND_EMAIL', updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
                     )
-                    .bind(&bot_id)
+                    .bind(bot_id)
                     .bind(&chat_id)
                     .execute(&state.pg)
                     .await;
@@ -761,25 +485,67 @@ pub(super) async fn telegram_polling_loop(state: AppState) {
                         "text": "🔄 <b>Kirim Ulang Kode OTP</b>\nSilakan ketik ulang alamat <b>email</b> Anda untuk menerima kode OTP baru:",
                         "parse_mode": "HTML"
                     });
-                    send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                    continue;
+                    send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
                 }
-
-                if text.starts_with("/setting") {
-                    let (txt, mk) = build_setting_message(&state.pg, &bot_id, &chat_id, &bot_name).await;
+                "change_email" => {
+                    let _ = sqlx::query(
+                        "UPDATE telegram_contacts SET reg_state = 'AWAITING_EMAIL', updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
+                    )
+                    .bind(bot_id)
+                    .bind(&chat_id)
+                    .execute(&state.pg)
+                    .await;
                     let reply = json!({
                         "chat_id": chat_id,
+                        "text": "📧 Silakan ketik alamat <b>email</b> baru Anda:",
+                        "parse_mode": "HTML"
+                    });
+                    send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+                }
+                "share_contact_yes" => {
+                    let reply = json!({
+                        "chat_id": chat_id,
+                        "text": "📱 Silakan tekan tombol di bawah untuk membagikan nomor HP Anda:",
+                        "parse_mode": "HTML",
+                        "reply_markup": {
+                            "keyboard": [[{ "text": "📱 Bagikan Nomor HP Saya", "request_contact": true }]],
+                            "resize_keyboard": true,
+                            "one_time_keyboard": true
+                        }
+                    });
+                    send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+                }
+                "share_contact_no" => {
+                    let reply = json!({
+                        "chat_id": chat_id,
+                        "text": "👍 Baik, akun Telegram Anda tetap terverifikasi menggunakan email tanpa nomor HP.",
+                        "parse_mode": "HTML",
+                        "reply_markup": { "remove_keyboard": true }
+                    });
+                    send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+                }
+                "toggle_active" => {
+                    let _ = sqlx::query(
+                        "UPDATE telegram_contacts SET is_active = NOT COALESCE(is_active, TRUE), updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
+                    )
+                    .bind(bot_id)
+                    .bind(&chat_id)
+                    .execute(&state.pg)
+                    .await;
+                    let (txt, mk) = build_setting_message(&state.pg, bot_id, &chat_id, bot_name).await;
+                    let payload = json!({
+                        "chat_id": chat_id,
+                        "message_id": cq_msg_id,
                         "text": txt,
                         "parse_mode": "HTML",
                         "reply_markup": mk
                     });
-                    send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                    continue;
+                    send_tg_json(&state.http, bot_token, "editMessageText", &payload).await;
                 }
-
-                if text.starts_with("/language") || text.starts_with("/languange") {
-                    let reply = json!({
+                "open_language" => {
+                    let payload = json!({
                         "chat_id": chat_id,
+                        "message_id": cq_msg_id,
                         "text": "🌐 <b>Pilih Bahasa / Choose Language</b>",
                         "parse_mode": "HTML",
                         "reply_markup": {
@@ -789,14 +555,36 @@ pub(super) async fn telegram_polling_loop(state: AppState) {
                             ]]
                         }
                     });
-                    send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                    continue;
+                    send_tg_json(&state.http, bot_token, "editMessageText", &payload).await;
                 }
-
-                if text.starts_with("/unregister") {
-                    let lang = get_contact_lang(&state.pg, &bot_id, &chat_id).await;
-                    let reply = json!({
+                "set_lang_id" | "set_lang_en" => {
+                    let new_lang = if data == "set_lang_en" { "en" } else { "id" };
+                    let _ = sqlx::query(
+                        "UPDATE telegram_contacts SET language = $3, updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
+                    )
+                    .bind(bot_id)
+                    .bind(&chat_id)
+                    .bind(new_lang)
+                    .execute(&state.pg)
+                    .await;
+                    let msg_txt = if new_lang == "en" {
+                        "✅ Language has been set to <b>English</b>."
+                    } else {
+                        "✅ Bahasa telah diubah ke <b>Bahasa Indonesia</b>."
+                    };
+                    let payload = json!({
                         "chat_id": chat_id,
+                        "message_id": cq_msg_id,
+                        "text": msg_txt,
+                        "parse_mode": "HTML"
+                    });
+                    send_tg_json(&state.http, bot_token, "editMessageText", &payload).await;
+                }
+                "ask_unregister" => {
+                    let lang = get_contact_lang(&state.pg, bot_id, &chat_id).await;
+                    let payload = json!({
+                        "chat_id": chat_id,
+                        "message_id": cq_msg_id,
                         "text": if lang == "en" {
                             "⚠️ <b>Confirm Unregister</b>\nAre you sure you want to unregister and stop receiving notifications from this bot?"
                         } else {
@@ -810,150 +598,503 @@ pub(super) async fn telegram_polling_loop(state: AppState) {
                             ]]
                         }
                     });
-                    send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                    continue;
+                    send_tg_json(&state.http, bot_token, "editMessageText", &payload).await;
                 }
-
-                if text.starts_with("/help") {
-                    let lang = get_contact_lang(&state.pg, &bot_id, &chat_id).await;
-                    let help_text = if lang == "en" {
-                        format!(
-                            "❓ <b>Bot Help — {}</b>\n\nAvailable commands:\n• /start — Register & verify email OTP / check account\n• /setting — Manage notifications, email, phone & language\n• /language — Choose bot language (ID / EN)\n• /unregister — Deactivate / remove notification registration\n• /resend — Resend email verification OTP\n• /help — Show this help message\n\nYour Chat ID: <code>{chat_id}</code>",
-                            esc(&bot_name)
-                        )
-                    } else {
-                        format!(
-                            "❓ <b>Panduan Bot — {}</b>\n\nDaftar perintah yang tersedia:\n• /start — Daftar & verifikasi email OTP / cek info akun\n• /setting — Pengaturan notifikasi, email, nomor HP & bahasa\n• /language — Pilih bahasa bot (Indonesia / English)\n• /unregister — Nonaktifkan / hapus registrasi notifikasi\n• /resend — Kirim ulang kode OTP verifikasi email\n• /help — Tampilkan panduan ini\n\nChat ID Anda: <code>{chat_id}</code>",
-                            esc(&bot_name)
-                        )
-                    };
-                    let reply = json!({
+                "confirm_unregister" => {
+                    let lang = get_contact_lang(&state.pg, bot_id, &chat_id).await;
+                    let _ = sqlx::query(
+                        "UPDATE telegram_contacts SET is_active = FALSE, email_verified = FALSE, email = NULL, phone_number = NULL, reg_state = NULL, updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
+                    )
+                    .bind(bot_id)
+                    .bind(&chat_id)
+                    .execute(&state.pg)
+                    .await;
+                    let payload = json!({
                         "chat_id": chat_id,
-                        "text": help_text,
+                        "message_id": cq_msg_id,
+                        "text": if lang == "en" {
+                            "👋 <b>Unregistered.</b>\nYour account has been deactivated. Send /start anytime to register again."
+                        } else {
+                            "👋 <b>Registrasi Dihapus.</b>\nAkun Anda telah dinonaktifkan. Ketik /start kapan saja jika ingin mendaftar kembali."
+                        },
                         "parse_mode": "HTML"
                     });
-                    send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                    continue;
+                    send_tg_json(&state.http, bot_token, "editMessageText", &payload).await;
                 }
-
-                if text.is_empty() {
-                    continue;
+                "cancel_unregister" => {
+                    let lang = get_contact_lang(&state.pg, bot_id, &chat_id).await;
+                    let payload = json!({
+                        "chat_id": chat_id,
+                        "message_id": cq_msg_id,
+                        "text": if lang == "en" { "👍 Cancelled. Your notification registration remains active." } else { "👍 Dibatalkan. Registrasi notifikasi Anda tetap aktif." },
+                        "parse_mode": "HTML"
+                    });
+                    send_tg_json(&state.http, bot_token, "editMessageText", &payload).await;
                 }
+                _ => {}
+            }
+        }
+        return;
+    }
 
-                // 4. State-based text handling (AWAITING_EMAIL / AWAITING_RESEND_EMAIL / AWAITING_OTP)
-                let state_row = sqlx::query(
-                    "SELECT reg_state, email, email_otp, email_otp_expires_at FROM telegram_contacts WHERE bot_id = $1 AND chat_id = $2 LIMIT 1",
-                )
-                .bind(&bot_id)
-                .bind(&chat_id)
-                .fetch_optional(&state.pg)
-                .await
-                .ok()
-                .flatten();
+    let msg = &upd["message"];
+    if !msg.is_object() {
+        return;
+    }
+    let msg_id = msg["message_id"].as_i64().unwrap_or(0);
+    let chat_id = msg["chat"]["id"].as_i64().map(|n| n.to_string()).unwrap_or_default();
+    if chat_id.is_empty() {
+        return;
+    }
+    let dedup = format!("{bot_id}:{chat_id}:{msg_id}");
+    if !mark_seen(seen, dedup).await {
+        return;
+    }
 
-                let reg_state = state_row
+    let fname = msg["from"]["first_name"].as_str().unwrap_or("");
+    let lname = msg["from"]["last_name"].as_str().unwrap_or("");
+    let uname = msg["from"]["username"].as_str().unwrap_or("");
+    let text = msg["text"].as_str().unwrap_or("").trim();
+    let esc = crate::features::core::notifications::escape_html;
+
+    // 1. Contact shared via Telegram button (optional step after verified)
+    if let Some(raw_phone) = msg["contact"]["phone_number"].as_str() {
+        let phone = normalize_phone_id(raw_phone);
+        if !phone.is_empty() {
+            let cid_uuid = Uuid::new_v4().to_string();
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO telegram_contacts (id, bot_id, chat_id, phone_number, first_name, last_name, username, is_active)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,TRUE)
+                ON CONFLICT (bot_id, chat_id) DO UPDATE SET
+                    phone_number = EXCLUDED.phone_number, first_name = EXCLUDED.first_name,
+                    last_name = EXCLUDED.last_name, username = EXCLUDED.username, is_active = TRUE, updated_at = CURRENT_TIMESTAMP
+                "#,
+            )
+            .bind(&cid_uuid)
+            .bind(bot_id)
+            .bind(&chat_id)
+            .bind(&phone)
+            .bind(fname)
+            .bind(lname)
+            .bind(uname)
+            .execute(&state.pg)
+            .await;
+
+            let reply = json!({
+                "chat_id": chat_id,
+                "text": format!("✅ <b>Nomor HP Berhasil Disimpan!</b>\nNomor <code>{phone}</code> berhasil ditautkan ke <b>{}</b>.", esc(bot_name)),
+                "parse_mode": "HTML",
+                "reply_markup": { "remove_keyboard": true }
+            });
+            send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+        }
+        return;
+    }
+
+    // 2. /start command
+    if text.starts_with("/start") {
+        let existing = sqlx::query(
+            "SELECT email, COALESCE(email_verified, FALSE) AS email_verified, phone_number FROM telegram_contacts WHERE bot_id = $1 AND chat_id = $2 LIMIT 1",
+        )
+        .bind(bot_id)
+        .bind(&chat_id)
+        .fetch_optional(&state.pg)
+        .await
+        .ok()
+        .flatten();
+
+        let is_verified = existing
+            .as_ref()
+            .and_then(|r| r.try_get::<bool, _>("email_verified").ok())
+            .unwrap_or(false);
+        let existing_email = existing
+            .as_ref()
+            .and_then(|r| r.try_get::<Option<String>, _>("email").ok().flatten())
+            .filter(|s| !s.trim().is_empty());
+
+        if is_verified {
+            if let Some(em) = existing_email {
+                let greet_name = if fname.trim().is_empty() { "Anda".to_string() } else { esc(fname.trim()) };
+                let phone_line = existing
                     .as_ref()
-                    .and_then(|r| r.try_get::<Option<String>, _>("reg_state").ok().flatten())
+                    .and_then(|r| r.try_get::<Option<String>, _>("phone_number").ok().flatten())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|p| format!("\n📱 Nomor HP: <code>{}</code>", esc(&p)))
                     .unwrap_or_default();
-
-                if reg_state == "AWAITING_EMAIL" || reg_state == "AWAITING_RESEND_EMAIL" {
-                    handle_email_otp_request(
-                        &state,
-                        &bot_id,
-                        &bot_name,
-                        &bot_token,
-                        &chat_id,
-                        fname,
-                        lname,
-                        uname,
-                        text,
-                    )
-                    .await;
-                } else if reg_state == "AWAITING_OTP" {
-                    let is_six_digits = text.len() == 6 && text.chars().all(|c| c.is_ascii_digit());
-                    if !is_six_digits {
-                        let reply = json!({
-                            "chat_id": chat_id,
-                            "text": "🔢 Silakan masukkan <b>6 digit kode OTP</b> yang dikirim ke email Anda, atau tekan tombol di bawah untuk kirim ulang:",
-                            "parse_mode": "HTML",
-                            "reply_markup": {
-                                "inline_keyboard": [[
-                                    { "text": "🔄 Kirim Ulang OTP", "callback_data": "resend_otp" }
-                                ]]
-                            }
-                        });
-                        send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                        continue;
+                let reply = json!({
+                    "chat_id": chat_id,
+                    "text": format!(
+                        "✅ <b>Akun Anda Sudah Terverifikasi!</b>\nHalo <b>{greet_name}</b>, akun Telegram Anda sudah terhubung ke <b>{}</b>.\n📧 Email: <code>{}</code>{phone_line}",
+                        esc(bot_name),
+                        esc(&em)
+                    ),
+                    "parse_mode": "HTML",
+                    "reply_markup": {
+                        "inline_keyboard": [
+                            [{ "text": "📱 Bagikan / Perbarui Nomor HP", "callback_data": "share_contact_yes" }],
+                            [{ "text": "📧 Ganti Email", "callback_data": "change_email" }]
+                        ]
                     }
+                });
+                send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+                return;
+            }
+        }
 
-                    let saved_otp = state_row
-                        .as_ref()
-                        .and_then(|r| r.try_get::<Option<String>, _>("email_otp").ok().flatten())
-                        .unwrap_or_default();
-                    let saved_email = state_row
-                        .as_ref()
-                        .and_then(|r| r.try_get::<Option<String>, _>("email").ok().flatten())
-                        .unwrap_or_default();
-                    let expires_at = state_row
-                        .as_ref()
-                        .and_then(|r| r.try_get::<Option<NaiveDateTime>, _>("email_otp_expires_at").ok().flatten());
+        let cid_uuid = Uuid::new_v4().to_string();
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO telegram_contacts (id, bot_id, chat_id, reg_state, first_name, last_name, username, is_active)
+            VALUES ($1,$2,$3,'AWAITING_EMAIL',$4,$5,$6,TRUE)
+            ON CONFLICT (bot_id, chat_id) DO UPDATE SET
+                reg_state = 'AWAITING_EMAIL',
+                first_name = EXCLUDED.first_name,
+                last_name = EXCLUDED.last_name,
+                username = EXCLUDED.username,
+                updated_at = CURRENT_TIMESTAMP
+            "#,
+        )
+        .bind(&cid_uuid)
+        .bind(bot_id)
+        .bind(&chat_id)
+        .bind(fname)
+        .bind(lname)
+        .bind(uname)
+        .execute(&state.pg)
+        .await;
 
-                    let now = Utc::now().naive_utc();
-                    let expired = expires_at.map(|exp| exp <= now).unwrap_or(true);
-                    if expired {
-                        let reply = json!({
-                            "chat_id": chat_id,
-                            "text": "⌛ <b>Kode OTP Kadaluarsa!</b>\nKode OTP berlaku maksimal 1 jam. Silakan klik tombol di bawah untuk meminta kode baru:",
-                            "parse_mode": "HTML",
-                            "reply_markup": {
-                                "inline_keyboard": [[
-                                    { "text": "🔄 Kirim Ulang OTP", "callback_data": "resend_otp" }
-                                ]]
-                            }
-                        });
-                        send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                    } else if saved_otp != text {
-                        let reply = json!({
-                            "chat_id": chat_id,
-                            "text": "❌ <b>Kode OTP Salah!</b>\nSilakan periksa kembali kode 6 digit di email Anda, atau klik tombol di bawah untuk kirim ulang:",
-                            "parse_mode": "HTML",
-                            "reply_markup": {
-                                "inline_keyboard": [[
-                                    { "text": "🔄 Kirim Ulang OTP", "callback_data": "resend_otp" }
-                                ]]
-                            }
-                        });
-                        send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                    } else {
-                        let _ = sqlx::query(
-                            "UPDATE telegram_contacts SET email_verified = TRUE, email_otp = NULL, email_otp_expires_at = NULL, reg_state = 'VERIFIED', is_active = TRUE, updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
-                        )
-                        .bind(&bot_id)
-                        .bind(&chat_id)
-                        .execute(&state.pg)
-                        .await;
+        let reply = json!({
+            "chat_id": chat_id,
+            "text": format!(
+                "👋 <b>Halo!</b>\nSelamat datang di <b>{}</b>.\nSilakan ketik <b>alamat email</b> Anda untuk mendapatkan kode OTP verifikasi (6 digit):",
+                esc(bot_name)
+            ),
+            "parse_mode": "HTML",
+            "reply_markup": { "remove_keyboard": true }
+        });
+        send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+        return;
+    }
 
-                        let reply = json!({
-                            "chat_id": chat_id,
-                            "text": format!(
-                                "✅ <b>Verifikasi Email Berhasil!</b>\nEmail <code>{}</code> telah terhubung ke <b>{}</b>.\n\nApakah Anda juga ingin membagikan nomor HP Anda (opsional)?",
-                                esc(&saved_email),
-                                esc(&bot_name)
-                            ),
-                            "parse_mode": "HTML",
-                            "reply_markup": {
-                                "inline_keyboard": [[
-                                    { "text": "✅ Yes, Bagikan Nomor HP", "callback_data": "share_contact_yes" },
-                                    { "text": "❌ No", "callback_data": "share_contact_no" }
-                                ]]
-                            }
-                        });
-                        send_tg_json(&state.http, &bot_token, "sendMessage", &reply).await;
-                    }
+    // 3. /resend, /setting, /language (/languange), /unregister, /help commands
+    if text.starts_with("/resend") {
+        let _ = sqlx::query(
+            "UPDATE telegram_contacts SET reg_state = 'AWAITING_RESEND_EMAIL', updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
+        )
+        .bind(bot_id)
+        .bind(&chat_id)
+        .execute(&state.pg)
+        .await;
+        let reply = json!({
+            "chat_id": chat_id,
+            "text": "🔄 <b>Kirim Ulang Kode OTP</b>\nSilakan ketik ulang alamat <b>email</b> Anda untuk menerima kode OTP baru:",
+            "parse_mode": "HTML"
+        });
+        send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+        return;
+    }
+
+    if text.starts_with("/setting") {
+        let (txt, mk) = build_setting_message(&state.pg, bot_id, &chat_id, bot_name).await;
+        let reply = json!({
+            "chat_id": chat_id,
+            "text": txt,
+            "parse_mode": "HTML",
+            "reply_markup": mk
+        });
+        send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+        return;
+    }
+
+    if text.starts_with("/language") || text.starts_with("/languange") {
+        let reply = json!({
+            "chat_id": chat_id,
+            "text": "🌐 <b>Pilih Bahasa / Choose Language</b>",
+            "parse_mode": "HTML",
+            "reply_markup": {
+                "inline_keyboard": [[
+                    { "text": "🇮🇩 Bahasa Indonesia", "callback_data": "set_lang_id" },
+                    { "text": "🇺🇸 English", "callback_data": "set_lang_en" }
+                ]]
+            }
+        });
+        send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+        return;
+    }
+
+    if text.starts_with("/unregister") {
+        let lang = get_contact_lang(&state.pg, bot_id, &chat_id).await;
+        let reply = json!({
+            "chat_id": chat_id,
+            "text": if lang == "en" {
+                "⚠️ <b>Confirm Unregister</b>\nAre you sure you want to unregister and stop receiving notifications from this bot?"
+            } else {
+                "⚠️ <b>Konfirmasi Unregister</b>\nApakah Anda yakin ingin menghapus registrasi dan berhenti menerima notifikasi dari bot ini?"
+            },
+            "parse_mode": "HTML",
+            "reply_markup": {
+                "inline_keyboard": [[
+                    { "text": if lang == "en" { "✅ Yes, Unregister" } else { "✅ Ya, Hapus" }, "callback_data": "confirm_unregister" },
+                    { "text": if lang == "en" { "❌ Cancel" } else { "❌ Batal" }, "callback_data": "cancel_unregister" }
+                ]]
+            }
+        });
+        send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+        return;
+    }
+
+    if text.starts_with("/help") {
+        let lang = get_contact_lang(&state.pg, bot_id, &chat_id).await;
+        let help_text = if lang == "en" {
+            format!(
+                "❓ <b>Bot Help — {}</b>\n\nAvailable commands:\n• /start — Register & verify email OTP / check account\n• /setting — Manage notifications, email, phone & language\n• /language — Choose bot language (ID / EN)\n• /unregister — Deactivate / remove notification registration\n• /resend — Resend email verification OTP\n• /help — Show this help message\n\nYour Chat ID: <code>{chat_id}</code>",
+                esc(bot_name)
+            )
+        } else {
+            format!(
+                "❓ <b>Panduan Bot — {}</b>\n\nDaftar perintah yang tersedia:\n• /start — Daftar & verifikasi email OTP / cek info akun\n• /setting — Pengaturan notifikasi, email, nomor HP & bahasa\n• /language — Pilih bahasa bot (Indonesia / English)\n• /unregister — Nonaktifkan / hapus registrasi notifikasi\n• /resend — Kirim ulang kode OTP verifikasi email\n• /help — Tampilkan panduan ini\n\nChat ID Anda: <code>{chat_id}</code>",
+                esc(bot_name)
+            )
+        };
+        let reply = json!({
+            "chat_id": chat_id,
+            "text": help_text,
+            "parse_mode": "HTML"
+        });
+        send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+        return;
+    }
+
+    if text.is_empty() {
+        return;
+    }
+
+    // 4. State-based text handling (AWAITING_EMAIL / AWAITING_RESEND_EMAIL / AWAITING_OTP)
+    let state_row = sqlx::query(
+        "SELECT reg_state, email, email_otp, email_otp_expires_at FROM telegram_contacts WHERE bot_id = $1 AND chat_id = $2 LIMIT 1",
+    )
+    .bind(bot_id)
+    .bind(&chat_id)
+    .fetch_optional(&state.pg)
+    .await
+    .ok()
+    .flatten();
+
+    let reg_state = state_row
+        .as_ref()
+        .and_then(|r| r.try_get::<Option<String>, _>("reg_state").ok().flatten())
+        .unwrap_or_default();
+
+    if reg_state == "AWAITING_EMAIL" || reg_state == "AWAITING_RESEND_EMAIL" {
+        handle_email_otp_request(
+            state,
+            bot_id,
+            bot_name,
+            bot_token,
+            &chat_id,
+            fname,
+            lname,
+            uname,
+            text,
+        )
+        .await;
+    } else if reg_state == "AWAITING_OTP" {
+        let is_six_digits = text.len() == 6 && text.chars().all(|c| c.is_ascii_digit());
+        if !is_six_digits {
+            let reply = json!({
+                "chat_id": chat_id,
+                "text": "🔢 Silakan masukkan <b>6 digit kode OTP</b> yang dikirim ke email Anda, atau tekan tombol di bawah untuk kirim ulang:",
+                "parse_mode": "HTML",
+                "reply_markup": {
+                    "inline_keyboard": [[
+                        { "text": "🔄 Kirim Ulang OTP", "callback_data": "resend_otp" }
+                    ]]
+                }
+            });
+            send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+            return;
+        }
+
+        let saved_otp = state_row
+            .as_ref()
+            .and_then(|r| r.try_get::<Option<String>, _>("email_otp").ok().flatten())
+            .unwrap_or_default();
+        let saved_email = state_row
+            .as_ref()
+            .and_then(|r| r.try_get::<Option<String>, _>("email").ok().flatten())
+            .unwrap_or_default();
+        let expires_at = state_row
+            .as_ref()
+            .and_then(|r| r.try_get::<Option<NaiveDateTime>, _>("email_otp_expires_at").ok().flatten());
+
+        let now = Utc::now().naive_utc();
+        let expired = expires_at.map(|exp| exp <= now).unwrap_or(true);
+        if expired {
+            let reply = json!({
+                "chat_id": chat_id,
+                "text": "⌛ <b>Kode OTP Kadaluarsa!</b>\nKode OTP berlaku maksimal 1 jam. Silakan klik tombol di bawah untuk meminta kode baru:",
+                "parse_mode": "HTML",
+                "reply_markup": {
+                    "inline_keyboard": [[
+                        { "text": "🔄 Kirim Ulang OTP", "callback_data": "resend_otp" }
+                    ]]
+                }
+            });
+            send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+        } else if saved_otp != text {
+            let reply = json!({
+                "chat_id": chat_id,
+                "text": "❌ <b>Kode OTP Salah!</b>\nSilakan periksa kembali kode 6 digit di email Anda, atau klik tombol di bawah untuk kirim ulang:",
+                "parse_mode": "HTML",
+                "reply_markup": {
+                    "inline_keyboard": [[
+                        { "text": "🔄 Kirim Ulang OTP", "callback_data": "resend_otp" }
+                    ]]
+                }
+            });
+            send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+        } else {
+            let _ = sqlx::query(
+                "UPDATE telegram_contacts SET email_verified = TRUE, email_otp = NULL, email_otp_expires_at = NULL, reg_state = 'VERIFIED', is_active = TRUE, updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
+            )
+            .bind(bot_id)
+            .bind(&chat_id)
+            .execute(&state.pg)
+            .await;
+
+            let reply = json!({
+                "chat_id": chat_id,
+                "text": format!(
+                    "✅ <b>Verifikasi Email Berhasil!</b>\nEmail <code>{}</code> telah terhubung ke <b>{}</b>.\n\nApakah Anda juga ingin membagikan nomor HP Anda (opsional)?",
+                    esc(&saved_email),
+                    esc(bot_name)
+                ),
+                "parse_mode": "HTML",
+                "reply_markup": {
+                    "inline_keyboard": [[
+                        { "text": "✅ Yes, Bagikan Nomor HP", "callback_data": "share_contact_yes" },
+                        { "text": "❌ No", "callback_data": "share_contact_no" }
+                    ]]
+                }
+            });
+            send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+        }
+    }
+}
+
+async fn run_bot_long_polling(
+    state: AppState,
+    bot_id: String,
+    seen: Arc<Mutex<HashSet<String>>>,
+    active_pollers: Arc<Mutex<HashSet<String>>>,
+) {
+    let mut offset: i64 = 0;
+    loop {
+        let row = sqlx::query(
+            "SELECT name, bot_token, is_polling_active FROM telegram_bot_configs WHERE id = $1 LIMIT 1",
+        )
+        .bind(&bot_id)
+        .fetch_optional(&state.pg)
+        .await
+        .ok()
+        .flatten();
+        let Some(b) = row else {
+            active_pollers.lock().await.remove(&bot_id);
+            return;
+        };
+        if !b.try_get::<bool, _>("is_polling_active").unwrap_or(true) {
+            active_pollers.lock().await.remove(&bot_id);
+            return;
+        }
+        let bot_name: String = b
+            .try_get::<Option<String>, _>("name")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Darkosync".into());
+        let bot_token: String = b.try_get("bot_token").unwrap_or_default();
+
+        let url = format!(
+            "https://api.telegram.org/bot{bot_token}/getUpdates?offset={offset}&limit=30&timeout=25"
+        );
+        let Ok(resp) = state
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+        else {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            continue;
+        };
+        let Ok(val) = resp.json::<Value>().await else {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            continue;
+        };
+        if let Some(updates) = val["result"].as_array() {
+            for upd in updates {
+                if let Some(uid) = upd["update_id"].as_i64() {
+                    offset = uid + 1;
+                }
+                process_telegram_update(&state, &bot_id, &bot_name, &bot_token, upd, &seen).await;
+            }
+        }
+    }
+}
+
+pub(super) async fn telegram_polling_loop(state: AppState) {
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let seen = webhook_seen_cache();
+    let active_pollers = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let mut commands_synced: HashSet<String> = HashSet::new();
+    let mut webhooks_synced: HashSet<String> = HashSet::new();
+
+    loop {
+        let webhook_base = std::env::var("TELEGRAM_WEBHOOK_BASE_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+
+        let bots = sqlx::query("SELECT id, name, bot_token FROM telegram_bot_configs WHERE is_polling_active = TRUE")
+            .fetch_all(&state.pg)
+            .await
+            .unwrap_or_default();
+
+        for b in &bots {
+            let bot_id: String = b.try_get("id").unwrap_or_default();
+            let bot_token: String = b.try_get("bot_token").unwrap_or_default();
+            if bot_id.is_empty() || bot_token.trim().is_empty() {
+                continue;
+            }
+            if commands_synced.insert(format!("{bot_id}:{bot_token}")) {
+                sync_bot_commands(&state.http, &bot_token).await;
+            }
+
+            if let Some(ref base) = webhook_base {
+                let wh_key = format!("{bot_id}:{bot_token}:{base}");
+                if webhooks_synced.insert(wh_key) {
+                    let wh_url = format!("{base}/api/telegram/webhook/{bot_id}");
+                    let payload = json!({
+                        "url": wh_url,
+                        "drop_pending_updates": false
+                    });
+                    send_tg_json(&state.http, &bot_token, "setWebhook", &payload).await;
+                    tracing::info!("Registered Telegram webhook for bot {bot_id} -> {wh_url}");
+                }
+            } else {
+                let mut guard = active_pollers.lock().await;
+                if guard.insert(bot_id.clone()) {
+                    tokio::spawn(run_bot_long_polling(
+                        state.clone(),
+                        bot_id,
+                        seen.clone(),
+                        active_pollers.clone(),
+                    ));
                 }
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
     }
 }
 

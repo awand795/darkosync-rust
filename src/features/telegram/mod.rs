@@ -22,6 +22,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/telegram/bots/test", post(bots_contacts::test_bot_token))
         .route("/api/telegram/bots/:id", put(bots_contacts::update_bot).delete(bots_contacts::delete_bot))
         .route("/api/telegram/bots/:id/polling", put(bots_contacts::toggle_bot_polling))
+        .route("/api/telegram/webhook/:bot_id", post(crate::workers::telegram_workers::telegram_webhook_handler))
         .route("/api/telegram/contacts", get(bots_contacts::list_contacts).post(bots_contacts::upsert_contact))
         .route("/api/telegram/contacts/:id", put(bots_contacts::update_contact).delete(bots_contacts::delete_contact))
         .route("/api/telegram/contacts/:id/toggle", put(bots_contacts::toggle_contact))
