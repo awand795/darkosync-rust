@@ -353,20 +353,25 @@ async fn handle_interactive_callback(
         if let Some(r) = row {
             let details_str: String = r.try_get("button_details_json").unwrap_or_default();
             let details: Value = serde_json::from_str(&details_str).unwrap_or(json!({}));
-            let detail_text = details
-                .get(idx_key)
-                .and_then(|v| v.as_str())
-                .unwrap_or("ℹ️ Detail tidak ditemukan.");
             let back_markup = json!({
                 "inline_keyboard": [[{ "text": back_label, "callback_data": format!("b:{token}") }]]
             });
+            let (detail_text, target_markup) = match details.get(idx_key) {
+                Some(Value::Object(obj)) => {
+                    let txt = obj.get("text").and_then(|v| v.as_str()).unwrap_or("ℹ️ Detail tidak ditemukan.");
+                    let rm = obj.get("reply_markup").cloned().unwrap_or_else(|| back_markup.clone());
+                    (txt, rm)
+                }
+                Some(Value::String(s)) => (s.as_str(), back_markup),
+                _ => ("ℹ️ Detail tidak ditemukan.", back_markup),
+            };
             if detail_text.len() <= 3900 {
                 let payload = json!({
                     "chat_id": chat_id,
                     "message_id": msg_id,
                     "text": detail_text,
                     "parse_mode": "HTML",
-                    "reply_markup": back_markup
+                    "reply_markup": target_markup
                 });
                 send_tg_json(&state.http, bot_token, "editMessageText", &payload).await;
             } else {
@@ -376,7 +381,7 @@ async fn handle_interactive_callback(
                     bot_token,
                     chat_id,
                     detail_text,
-                    Some(&back_markup),
+                    Some(&target_markup),
                     3,
                 )
                 .await;

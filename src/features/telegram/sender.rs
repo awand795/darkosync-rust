@@ -333,6 +333,114 @@ fn parse_json_col(row: &Map<String, Value>, keys: &[&str]) -> Option<Value> {
     None
 }
 
+fn compile_keyboard_rows(
+    rows_val: &[Value],
+    raw_details: &Map<String, Value>,
+    msg_token: &str,
+    key_to_idx: &mut HashMap<String, String>,
+    indexed_details: &mut Map<String, Value>,
+    next_idx: &mut usize,
+) -> Vec<Value> {
+    let mut build_btn = |obj: &Map<String, Value>| -> Option<Value> {
+        let text = obj.get("text").and_then(|v| v.as_str())?.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if let Some(url) = obj.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            return Some(json!({ "text": text, "url": url.trim() }));
+        }
+        let key = obj
+            .get("key")
+            .or_else(|| obj.get("detail_key"))
+            .or_else(|| obj.get("callback_data"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(text)
+            .trim();
+        if key == "__back__" {
+            return Some(json!({ "text": text, "callback_data": format!("b:{msg_token}") }));
+        }
+        let lower_key = key.to_lowercase();
+        if let Some(existing_idx) = key_to_idx.get(&lower_key) {
+            return Some(json!({ "text": text, "callback_data": format!("d:{msg_token}:{existing_idx}") }));
+        }
+
+        let idx_key = next_idx.to_string();
+        *next_idx += 1;
+        key_to_idx.insert(lower_key, idx_key.clone());
+
+        let detail_val = raw_details
+            .get(key)
+            .or_else(|| raw_details.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v));
+
+        if let Some(Value::Object(det_obj)) = detail_val {
+            let sub_text = det_obj
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or(text)
+                .to_string();
+            let sub_rows_raw = det_obj
+                .get("buttons")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut sub_kb = compile_keyboard_rows(
+                &sub_rows_raw,
+                raw_details,
+                msg_token,
+                key_to_idx,
+                indexed_details,
+                next_idx,
+            );
+            let has_back = sub_rows_raw.iter().any(|r| {
+                r.as_array()
+                    .map(|arr| arr.iter().any(|b| b.get("key").and_then(|v| v.as_str()) == Some("__back__")))
+                    .unwrap_or(false)
+            });
+            if !has_back {
+                sub_kb.push(json!([{ "text": "⬅️ Kembali ke Rekap", "callback_data": format!("b:{msg_token}") }]));
+            }
+            indexed_details.insert(
+                idx_key.clone(),
+                json!({ "text": sub_text, "reply_markup": { "inline_keyboard": sub_kb } }),
+            );
+        } else {
+            let detail_text = detail_val
+                .and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string())))
+                .unwrap_or_else(|| {
+                    if key.eq_ignore_ascii_case("help") {
+                        "❓ <b>Panduan Notifikasi</b>\nKlik tombol di atas untuk melihat daftar dan detail data.".to_string()
+                    } else {
+                        format!("ℹ️ Tidak ada data detail untuk <b>{text}</b>.")
+                    }
+                });
+            indexed_details.insert(idx_key.clone(), Value::String(detail_text));
+        }
+        Some(json!({ "text": text, "callback_data": format!("d:{msg_token}:{idx_key}") }))
+    };
+
+    let mut keyboard_rows = Vec::new();
+    for item in rows_val {
+        if let Some(row_arr) = item.as_array() {
+            let mut row_btns = Vec::new();
+            for b in row_arr {
+                if let Some(obj) = b.as_object() {
+                    if let Some(built) = build_btn(obj) {
+                        row_btns.push(built);
+                    }
+                }
+            }
+            if !row_btns.is_empty() {
+                keyboard_rows.push(Value::Array(row_btns));
+            }
+        } else if let Some(obj) = item.as_object() {
+            if let Some(built) = build_btn(obj) {
+                keyboard_rows.push(json!([built]));
+            }
+        }
+    }
+    keyboard_rows
+}
+
 pub async fn prepare_interactive_reply_markup(
     pg: &PgPool,
     bot_id: &str,
@@ -359,66 +467,17 @@ pub async fn prepare_interactive_reply_markup(
     let msg_token = Uuid::new_v4().to_string().replace('-', "");
     let msg_token = &msg_token[..10];
     let mut indexed_details = Map::new();
-    let mut keyboard_rows: Vec<Value> = Vec::new();
-    let mut btn_idx: usize = 0;
+    let mut key_to_idx = HashMap::new();
+    let mut next_idx: usize = 0;
 
-    let mut build_btn = |obj: &Map<String, Value>| -> Option<Value> {
-        let text = obj.get("text").and_then(|v| v.as_str())?.trim();
-        if text.is_empty() {
-            return None;
-        }
-        if let Some(url) = obj.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-            return Some(json!({ "text": text, "url": url.trim() }));
-        }
-        let key = obj
-            .get("key")
-            .or_else(|| obj.get("detail_key"))
-            .or_else(|| obj.get("callback_data"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(text)
-            .trim();
-        let detail_text = raw_details
-            .get(key)
-            .or_else(|| raw_details.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v))
-            .and_then(|v| {
-                if let Some(s) = v.as_str() {
-                    Some(s.to_string())
-                } else {
-                    Some(v.to_string())
-                }
-            })
-            .unwrap_or_else(|| {
-                if key.eq_ignore_ascii_case("help") {
-                    "❓ <b>Panduan Notifikasi</b>\nKlik salah satu tombol perusahaan atau kategori pada pesan rekap untuk melihat daftar detail pengajuan yang masih pending.".to_string()
-                } else {
-                    format!("ℹ️ Tidak ada data detail untuk <b>{text}</b>.")
-                }
-            });
-        let idx_key = btn_idx.to_string();
-        indexed_details.insert(idx_key.clone(), Value::String(detail_text));
-        btn_idx += 1;
-        Some(json!({ "text": text, "callback_data": format!("d:{msg_token}:{idx_key}") }))
-    };
-
-    for item in &rows_val {
-        if let Some(row_arr) = item.as_array() {
-            let mut row_btns = Vec::new();
-            for b in row_arr {
-                if let Some(obj) = b.as_object() {
-                    if let Some(built) = build_btn(obj) {
-                        row_btns.push(built);
-                    }
-                }
-            }
-            if !row_btns.is_empty() {
-                keyboard_rows.push(Value::Array(row_btns));
-            }
-        } else if let Some(obj) = item.as_object() {
-            if let Some(built) = build_btn(obj) {
-                keyboard_rows.push(json!([built]));
-            }
-        }
-    }
+    let keyboard_rows = compile_keyboard_rows(
+        &rows_val,
+        &raw_details,
+        msg_token,
+        &mut key_to_idx,
+        &mut indexed_details,
+        &mut next_idx,
+    );
 
     if keyboard_rows.is_empty() {
         return None;
