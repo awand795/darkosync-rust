@@ -388,10 +388,31 @@ fn compile_keyboard_rows(
             if !has_back {
                 sub_kb.push(json!([{ "text": "⬅️ Kembali ke Rekap", "callback_data": format!("b:{msg_token}") }]));
             }
-            indexed_details.insert(
-                idx_key.clone(),
-                json!({ "text": sub_text, "reply_markup": { "inline_keyboard": sub_kb } }),
-            );
+            let sub_messages: Vec<String> = det_obj
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string).or_else(|| {
+                            if v.is_null() { None } else { Some(v.to_string()) }
+                        }))
+                        .filter(|s| !s.trim().is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let entry = if !sub_messages.is_empty() {
+                json!({
+                    "text": sub_messages[0],
+                    "messages": sub_messages,
+                    "reply_markup": { "inline_keyboard": sub_kb }
+                })
+            } else {
+                json!({
+                    "text": sub_text,
+                    "reply_markup": { "inline_keyboard": sub_kb }
+                })
+            };
+            indexed_details.insert(idx_key.clone(), entry);
         } else {
             let detail_text = detail_val
                 .and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string())))

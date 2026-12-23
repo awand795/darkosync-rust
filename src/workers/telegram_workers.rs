@@ -359,16 +359,47 @@ async fn handle_interactive_callback(
             let back_markup = json!({
                 "inline_keyboard": [[{ "text": back_label, "callback_data": format!("b:{token}") }]]
             });
-            let (detail_text, target_markup) = match details.get(idx_key) {
+            let (multi_msgs, detail_text, target_markup) = match details.get(idx_key) {
                 Some(Value::Object(obj)) => {
-                    let txt = obj.get("text").and_then(|v| v.as_str()).unwrap_or("ℹ️ Detail tidak ditemukan.");
                     let rm = obj.get("reply_markup").cloned().unwrap_or_else(|| back_markup.clone());
-                    (txt, rm)
+                    let msgs: Vec<&str> = obj
+                        .get("messages")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if msgs.len() > 1 {
+                        (Some(msgs), "", rm)
+                    } else if msgs.len() == 1 {
+                        (None, msgs[0], rm)
+                    } else {
+                        let txt = obj.get("text").and_then(|v| v.as_str()).unwrap_or("ℹ️ Detail tidak ditemukan.");
+                        (None, txt, rm)
+                    }
                 }
-                Some(Value::String(s)) => (s.as_str(), back_markup),
-                _ => ("ℹ️ Detail tidak ditemukan.", back_markup),
+                Some(Value::String(s)) => (None, s.as_str(), back_markup),
+                _ => (None, "ℹ️ Detail tidak ditemukan.", back_markup),
             };
-            if detail_text.len() <= 3900 {
+            if let Some(msgs) = multi_msgs {
+                let last_idx = msgs.len().saturating_sub(1);
+                for (i, m) in msgs.iter().enumerate() {
+                    let rm = if i == last_idx { Some(&target_markup) } else { None };
+                    let _ = send_telegram_message_with_markup(
+                        &state.http,
+                        &state.tg_rate_limiter,
+                        bot_token,
+                        chat_id,
+                        m,
+                        rm,
+                        3,
+                    )
+                    .await;
+                }
+            } else if detail_text.len() <= 3900 {
                 let payload = json!({
                     "chat_id": chat_id,
                     "message_id": msg_id,
