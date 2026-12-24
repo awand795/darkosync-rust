@@ -185,7 +185,7 @@ async fn handle_email_otp_request(
     let reply = json!({
         "chat_id": chat_id,
         "text": format!(
-            "📧 <b>Kode OTP Terkirim!</b>\nKami telah mengirimkan kode OTP 6 digit ke <code>{}</code>.\nKode berlaku selama <b>1 jam</b>.\n\nSilakan ketik <b>6 digit kode OTP</b> tersebut di sini untuk menyelesaikan verifikasi:",
+            "📧 <b>Kode OTP Terkirim!</b>\nUntuk melanjutkan, Silakan ketik kode OTP 6 digit yang dikirim ke email : <code>{}</code>.\n\nKode berlaku selama <b>1 jam</b>.",
             esc(&lower_email)
         ),
         "parse_mode": "HTML",
@@ -198,17 +198,188 @@ async fn handle_email_otp_request(
     send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
 }
 
-async fn sync_bot_commands(http: &reqwest::Client, bot_token: &str) {
-    let payload = json!({
-        "commands": [
-            { "command": "start", "description": "Daftar / verifikasi email OTP atau cek info akun" },
-            { "command": "setting", "description": "Pengaturan notifikasi, email, nomor HP & bahasa" },
-            { "command": "language", "description": "Pilih bahasa bot (Indonesia / English)" },
-            { "command": "unregister", "description": "Nonaktifkan / hapus registrasi notifikasi" },
-            { "command": "help", "description": "Panduan penggunaan & daftar perintah bot" }
-        ]
-    });
-    send_tg_json(http, bot_token, "setMyCommands", &payload).await;
+async fn handle_custom_command(
+    state: &AppState,
+    bot_id: &str,
+    bot_token: &str,
+    chat_id: &str,
+    raw_cmd: &str,
+) -> bool {
+    let cmd_clean = raw_cmd
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("");
+    let cmd = crate::features::telegram::commands::normalize_command_name(cmd_clean);
+    if cmd.is_empty() {
+        return false;
+    }
+
+    let row_opt = sqlx::query(
+        r#"
+        SELECT c.id, c.watcher_id, c.connection_id, c.sql_query, c.template_message,
+               c.allowed_chat_ids, w.connection_id AS watcher_conn_id
+        FROM telegram_bot_commands c
+        LEFT JOIN telegram_watchers w ON w.id = c.watcher_id
+        WHERE c.bot_id = $1 AND LOWER(c.command) = $2 AND c.is_active = TRUE
+        LIMIT 1
+        "#,
+    )
+    .bind(bot_id)
+    .bind(&cmd)
+    .fetch_optional(&state.pg)
+    .await
+    .ok()
+    .flatten();
+
+    let Some(r) = row_opt else {
+        return false;
+    };
+
+    let allowed_raw: Option<String> = r.try_get("allowed_chat_ids").ok().flatten();
+    let allowed = crate::features::telegram::commands::parse_allowed_chat_ids(allowed_raw.as_deref());
+    if !allowed.is_empty() && !allowed.iter().any(|a| a == chat_id) {
+        send_tg_json(
+            &state.http,
+            bot_token,
+            "sendMessage",
+            &json!({
+                "chat_id": chat_id,
+                "text": "⛔ Anda tidak memiliki akses ke perintah ini."
+            }),
+        )
+        .await;
+        return true;
+    }
+
+    let conn_id = r
+        .try_get::<Option<String>, _>("connection_id")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            r.try_get::<Option<String>, _>("watcher_conn_id")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
+
+    if conn_id.is_empty() {
+        send_tg_json(
+            &state.http,
+            bot_token,
+            "sendMessage",
+            &json!({
+                "chat_id": chat_id,
+                "text": "⚠️ Koneksi database belum dikonfigurasi untuk perintah ini."
+            }),
+        )
+        .await;
+        return true;
+    }
+
+    let spec = match db_drivers::load_conn_spec_by_id(&state.pg, &conn_id).await {
+        Ok(s) => s,
+        Err(e) => {
+            send_tg_json(
+                &state.http,
+                bot_token,
+                "sendMessage",
+                &json!({
+                    "chat_id": chat_id,
+                    "text": format!("⚠️ Gagal memuat koneksi database: {e}")
+                }),
+            )
+            .await;
+            return true;
+        }
+    };
+
+    let contact = sqlx::query(
+        "SELECT email, phone_number FROM telegram_contacts WHERE bot_id = $1 AND chat_id = $2 LIMIT 1",
+    )
+    .bind(bot_id)
+    .bind(chat_id)
+    .fetch_optional(&state.pg)
+    .await
+    .ok()
+    .flatten();
+    let user_email = contact
+        .as_ref()
+        .and_then(|c| c.try_get::<Option<String>, _>("email").ok().flatten())
+        .unwrap_or_default();
+    let user_hp = contact
+        .as_ref()
+        .and_then(|c| c.try_get::<Option<String>, _>("phone_number").ok().flatten())
+        .unwrap_or_default();
+
+    let mut params: HashMap<String, Value> = HashMap::new();
+    params.insert("chat_id".to_string(), Value::String(chat_id.to_string()));
+    params.insert("user_email".to_string(), Value::String(user_email));
+    params.insert("user_hp".to_string(), Value::String(user_hp));
+
+    let sql_query: String = r.try_get("sql_query").unwrap_or_default();
+    let tpl: String = r
+        .try_get::<Option<String>, _>("template_message")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "{{pesan}}".to_string());
+
+    match db_drivers::execute_named_sql(&spec, &state.ssh, &sql_query, &params, false).await {
+        Ok(res) => {
+            if res.rows.is_empty() {
+                send_tg_json(
+                    &state.http,
+                    bot_token,
+                    "sendMessage",
+                    &json!({
+                        "chat_id": chat_id,
+                        "text": format!("ℹ️ Tidak ada data untuk perintah /{cmd} saat ini.")
+                    }),
+                )
+                .await;
+            } else {
+                for row_map in &res.rows {
+                    let msg = render_telegram_template(&tpl, row_map);
+                    let reply_markup = prepare_interactive_reply_markup(
+                        &state.pg,
+                        bot_id,
+                        chat_id,
+                        &msg,
+                        row_map,
+                    )
+                    .await;
+                    let _ = send_telegram_message_with_markup(
+                        &state.http,
+                        &state.tg_rate_limiter,
+                        bot_token,
+                        chat_id,
+                        &msg,
+                        reply_markup.as_ref(),
+                        3,
+                    )
+                    .await;
+                }
+            }
+        }
+        Err(e) => {
+            send_tg_json(
+                &state.http,
+                bot_token,
+                "sendMessage",
+                &json!({
+                    "chat_id": chat_id,
+                    "text": format!("⚠️ Gagal menjalankan query /{cmd}: {e}")
+                }),
+            )
+            .await;
+        }
+    }
+    true
 }
 
 async fn get_contact_lang(pg: &sqlx::PgPool, bot_id: &str, chat_id: &str) -> String {
@@ -798,7 +969,7 @@ async fn process_telegram_update(
         let reply = json!({
             "chat_id": chat_id,
             "text": format!(
-                "👋 <b>Halo!</b>\nSelamat datang di <b>{}</b>.\nSilakan ketik <b>alamat email</b> Anda untuk mendapatkan kode OTP verifikasi (6 digit):",
+                "👋 <b>Selamat Datang di {}!</b>\n\nUntuk memulai, Silahkan Ketik email Anda yang terdaftar di perusahaan\n\nContoh: <code>email@domain.com</code>\n\nKetik /cancel untuk membatalkan.",
                 esc(bot_name)
             ),
             "parse_mode": "HTML",
@@ -808,7 +979,25 @@ async fn process_telegram_update(
         return;
     }
 
-    // 3. /resend, /setting, /language (/languange), /unregister, /help commands
+    // 3. /cancel, /resend, /setting, /language (/languange), /unregister, /help commands
+    if text.starts_with("/cancel") {
+        let _ = sqlx::query(
+            "UPDATE telegram_contacts SET reg_state = NULL, updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
+        )
+        .bind(bot_id)
+        .bind(&chat_id)
+        .execute(&state.pg)
+        .await;
+        let reply = json!({
+            "chat_id": chat_id,
+            "text": "❌ Proses dibatalkan. Ketik /start kapan saja untuk memulai kembali.",
+            "parse_mode": "HTML",
+            "reply_markup": { "remove_keyboard": true }
+        });
+        send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
+        return;
+    }
+
     if text.starts_with("/resend") {
         let _ = sqlx::query(
             "UPDATE telegram_contacts SET reg_state = 'AWAITING_RESEND_EMAIL', updated_at = CURRENT_TIMESTAMP WHERE bot_id = $1 AND chat_id = $2",
@@ -895,6 +1084,13 @@ async fn process_telegram_update(
         });
         send_tg_json(&state.http, bot_token, "sendMessage", &reply).await;
         return;
+    }
+
+    // 3b. Custom slash commands per-bot / per-watcher
+    if text.starts_with('/') {
+        if handle_custom_command(state, bot_id, bot_token, &chat_id, text).await {
+            return;
+        }
     }
 
     if text.is_empty() {
@@ -1099,7 +1295,7 @@ pub(super) async fn telegram_polling_loop(state: AppState) {
                 continue;
             }
             if commands_synced.insert(format!("{bot_id}:{bot_token}")) {
-                sync_bot_commands(&state.http, &bot_token).await;
+                crate::features::telegram::commands::sync_bot_commands_for_bot(&state.pg, &state.http, &bot_id).await;
             }
 
             if let Some(ref base) = webhook_base {

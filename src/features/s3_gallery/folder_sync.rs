@@ -11,7 +11,7 @@ use sqlx::Row;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -801,14 +801,23 @@ async fn execute_with_ssh_session(
         flush_checkpoint_batch(&state.pg, &job.id, &batch_paths, &batch_sizes, &batch_mtimes, &batch_keys, job.overwrite).await?;
     }
 
-    let (total, uploaded, skipped, failed) = refresh_job_counts(&state.pg, &job.id).await;
+    let (total, _all_uploaded, _all_skipped, _all_failed) = refresh_job_counts(&state.pg, &job.id).await;
+    let unchanged_skipped: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM s3_sync_checkpoints WHERE job_id = $1 AND status IN ('UPLOADED', 'SKIPPED')",
+    )
+    .bind(&job.id)
+    .fetch_one(&state.pg)
+    .await
+    .unwrap_or(0);
+    let run_uploaded = Arc::new(AtomicI64::new(0));
+    let run_skipped = Arc::new(AtomicI64::new(unchanged_skipped));
+    let run_failed = Arc::new(AtomicI64::new(0));
+
     let _ = sqlx::query(
-        "UPDATE s3_sync_jobs SET status = 'RUNNING', total_files = $1, uploaded_count = $2, skipped_count = $3, failed_count = $4, last_message = 'Mengunggah file ke S3...', updated_at = CURRENT_TIMESTAMP WHERE id = $5",
+        "UPDATE s3_sync_jobs SET status = 'RUNNING', total_files = $1, uploaded_count = 0, skipped_count = $2, failed_count = 0, last_message = 'Mengunggah file ke S3...', updated_at = CURRENT_TIMESTAMP WHERE id = $3",
     )
     .bind(total)
-    .bind(uploaded)
-    .bind(skipped)
-    .bind(failed)
+    .bind(unchanged_skipped)
     .bind(&job.id)
     .execute(&state.pg)
     .await;
@@ -853,6 +862,9 @@ async fn execute_with_ssh_session(
                 let overwrite = job.overwrite;
                 let cflag = cancel_flag.clone();
                 let counter = processed_since_flush.clone();
+                let r_up = run_uploaded.clone();
+                let r_skip = run_skipped.clone();
+                let r_fail = run_failed.clone();
 
                 async move {
                     if cflag.load(Ordering::Relaxed) {
@@ -877,6 +889,11 @@ async fn execute_with_ssh_session(
 
                     match outcome {
                         Ok(status_str) => {
+                            if status_str == "UPLOADED" {
+                                r_up.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                r_skip.fetch_add(1, Ordering::Relaxed);
+                            }
                             let _ = sqlx::query(
                                 "UPDATE s3_sync_checkpoints SET status = $1, error_message = '', updated_at = CURRENT_TIMESTAMP WHERE job_id = $2 AND rel_path = $3",
                             )
@@ -887,6 +904,7 @@ async fn execute_with_ssh_session(
                             .await;
                         }
                         Err(err_msg) => {
+                            r_fail.fetch_add(1, Ordering::Relaxed);
                             let _ = sqlx::query(
                                 "UPDATE s3_sync_checkpoints SET status = 'FAILED', error_message = $1, updated_at = CURRENT_TIMESTAMP WHERE job_id = $2 AND rel_path = $3",
                             )
@@ -900,14 +918,14 @@ async fn execute_with_ssh_session(
 
                     let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
                     if n % 25 == 0 {
-                        let (t, u, s, f) = refresh_job_counts(&st.pg, &jid).await;
+                        let (t, _, _, _) = refresh_job_counts(&st.pg, &jid).await;
                         let _ = sqlx::query(
                             "UPDATE s3_sync_jobs SET total_files = $1, uploaded_count = $2, skipped_count = $3, failed_count = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
                         )
                         .bind(t)
-                        .bind(u)
-                        .bind(s)
-                        .bind(f)
+                        .bind(r_up.load(Ordering::Relaxed))
+                        .bind(r_skip.load(Ordering::Relaxed))
+                        .bind(r_fail.load(Ordering::Relaxed))
                         .bind(&jid)
                         .execute(&st.pg)
                         .await;
@@ -917,7 +935,10 @@ async fn execute_with_ssh_session(
             .await;
     }
 
-    let (total, uploaded, skipped, failed) = refresh_job_counts(&state.pg, &job.id).await;
+    let (total, _, _, _) = refresh_job_counts(&state.pg, &job.id).await;
+    let uploaded = run_uploaded.load(Ordering::Relaxed);
+    let skipped = run_skipped.load(Ordering::Relaxed);
+    let failed = run_failed.load(Ordering::Relaxed);
     let was_cancelled = cancel_flag.load(Ordering::Relaxed);
     let final_status = if was_cancelled { "PAUSED" } else { "COMPLETED" };
     let final_msg = if was_cancelled {

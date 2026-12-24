@@ -697,6 +697,23 @@ async fn init_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS telegram_bot_commands (
+            id VARCHAR(64) PRIMARY KEY,
+            bot_id VARCHAR(255) NOT NULL,
+            watcher_id VARCHAR(255),
+            command VARCHAR(64) NOT NULL,
+            description VARCHAR(255) NOT NULL,
+            connection_id VARCHAR(255),
+            sql_query TEXT NOT NULL,
+            template_message TEXT DEFAULT '{{pesan}}',
+            allowed_chat_ids TEXT,
+            is_active BOOLEAN DEFAULT TRUE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT uq_telegram_bot_command UNIQUE (bot_id, command)
+        )
+        "#,
     ];
 
     for stmt in ddl_statements {
