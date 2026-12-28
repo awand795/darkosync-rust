@@ -474,11 +474,64 @@ fn inject_mv_metadata_cols(
         }
     }
 
+    let aliased_select = alias_qualified_select_items(select_part);
     if additions.is_empty() {
-        sql.to_string()
+        format!("{aliased_select}{from_onwards}")
     } else {
-        format!("{select_part}, {}{from_onwards}", additions.join(", "))
+        format!("{aliased_select}, {}{from_onwards}", additions.join(", "))
     }
+}
+
+fn alias_qualified_select_items(select_part: &str) -> String {
+    let upper = select_part.to_ascii_uppercase();
+    let Some(sel_idx) = upper.find("SELECT") else {
+        return select_part.to_string();
+    };
+    let head = &select_part[..sel_idx + 6];
+    let rest = &select_part[sel_idx + 6..];
+    let mut items: Vec<String> = Vec::new();
+    let mut buf = String::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    for ch in rest.chars() {
+        if ch == '\'' {
+            in_str = !in_str;
+            buf.push(ch);
+        } else if !in_str {
+            match ch {
+                '(' => {
+                    depth += 1;
+                    buf.push(ch);
+                }
+                ')' => {
+                    depth -= 1;
+                    buf.push(ch);
+                }
+                ',' if depth == 0 => {
+                    items.push(buf.trim().to_string());
+                    buf.clear();
+                }
+                _ => buf.push(ch),
+            }
+        } else {
+            buf.push(ch);
+        }
+    }
+    if !buf.trim().is_empty() {
+        items.push(buf.trim().to_string());
+    }
+    let qual_re = regex::Regex::new(r"^([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)$").unwrap();
+    let out: Vec<String> = items
+        .into_iter()
+        .map(|it| {
+            if let Some(cap) = qual_re.captures(&it) {
+                format!("{it} AS {}", &cap[2])
+            } else {
+                it
+            }
+        })
+        .collect();
+    format!("{head} {}", out.join(", "))
 }
 
 fn add_primary_pk_filters_to_where(
@@ -821,7 +874,10 @@ pub async fn deploy_single_source_pipeline(
                     let mv_ddl = format!(
                         "CREATE MATERIALIZED VIEW IF NOT EXISTS `{ch_db}`.`{mv_name}` TO `{ch_db}`.`{clean_target}` AS {rewritten}"
                     );
-                    let _ = db_drivers::clickhouse_execute_raw(tgt_spec, &state.ssh, &mv_ddl).await;
+                    if let Err(e) = db_drivers::clickhouse_execute_raw(tgt_spec, &state.ssh, &mv_ddl).await {
+                        tracing::warn!("Failed creating MV `{ch_db}`.`{mv_name}`: {e}");
+                        send_sse(tx, format!("WARN: Materialized View `{mv_name}` failed: {e}"));
+                    }
 
                     // Direct initial backfill of landing table from PostgreSQL source with version = 0 so live CDC LSNs always win
                     if db_drivers::normalized_driver(&src_spec.db_type) == "postgresql" {
