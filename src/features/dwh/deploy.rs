@@ -825,7 +825,7 @@ pub async fn deploy_single_source_pipeline(
                         };
                         let bf_cols: Vec<String> = dcols.iter().map(|c| format!("`{}`", c.name)).collect();
                         let bf_sql = format!(
-                            "INSERT INTO `{ch_db}`.`{landing}` ({}, `version`, `is_deleted`) SELECT {}, 0, 0 FROM postgresql('{}:{}', '{}', '{}', '{}', '{}', '{}')",
+                            "INSERT INTO `{ch_db}`.`{landing}` ({}, `version`, `is_deleted`) SELECT {}, 0, 0 FROM postgresql('{}:{}', '{}', '{}', '{}', '{}', '{}') SETTINGS session_timezone = 'UTC'",
                             bf_cols.join(", "),
                             bf_cols.join(", "),
                             src_host,
