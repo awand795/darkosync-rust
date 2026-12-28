@@ -842,7 +842,11 @@ pub async fn deploy_single_source_pipeline(
         send_sse(tx, format!("ClickHouse table `{ch_db}`.`{clean_target}` & view `v_{clean_target}` ready (ORDER BY {pk_order})."));
 
         // Create landing tables & Materialized Views for all ClickHouse deploys (single-table and JOIN)
+        // Use 3 passes so all joined landing tables exist before creating any rotated Materialized View
+        // (avoids ClickHouse Code: 60 UNKNOWN_TABLE when HashMap iteration order hits table A before table B),
+        // and all MVs exist before initial backfill.
         if !phys_tables.is_empty() {
+            // Pass 1: Create all landing tables
             for (pt, landing) in &table_to_landing {
                 if let Some(dcols) = table_cols_map.get(pt) {
                     let lpks = table_pks_map.get(pt).cloned().unwrap_or_else(|| vec![dcols.first().map(|c| c.name.clone()).unwrap_or_else(|| "id".into())]);
@@ -862,7 +866,13 @@ pub async fn deploy_single_source_pipeline(
                         ldefs.join(", ")
                     );
                     let _ = db_drivers::clickhouse_execute_raw(tgt_spec, &state.ssh, &lddl).await;
+                }
+            }
 
+            // Pass 2: Create all rotated Materialized Views (all landing tables now exist)
+            for (pt, landing) in &table_to_landing {
+                if let Some(dcols) = table_cols_map.get(pt) {
+                    let lpks = table_pks_map.get(pt).cloned().unwrap_or_else(|| vec![dcols.first().map(|c| c.name.clone()).unwrap_or_else(|| "id".into())]);
                     let inlined = inline_ctes(&cleaned_query, &base_name);
                     let ch_rewritten = rewrite_sql_for_clickhouse(&inlined, ch_db, &table_to_landing);
                     let rotated = rotate_query_for_trigger(&ch_rewritten, landing);
@@ -882,8 +892,12 @@ pub async fn deploy_single_source_pipeline(
                         tracing::warn!("Failed creating MV `{ch_db}`.`{mv_name}`: {e}");
                         send_sse(tx, format!("WARN: Materialized View `{mv_name}` failed: {e}"));
                     }
+                }
+            }
 
-                    // Direct initial backfill of landing table from PostgreSQL source with version = 0 so live CDC LSNs always win
+            // Pass 3: Direct initial backfill of landing tables from PostgreSQL source with version = 0 so live CDC LSNs always win
+            for (pt, landing) in &table_to_landing {
+                if let Some(dcols) = table_cols_map.get(pt) {
                     if db_drivers::normalized_driver(&src_spec.db_type) == "postgresql" {
                         let (src_sc, src_tb) = pt.split_once('.').unwrap_or(("public", pt.as_str()));
                         let (src_host, src_port) = if src_spec.use_ssh {
