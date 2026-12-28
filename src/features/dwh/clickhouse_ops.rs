@@ -311,7 +311,7 @@ pub(super) async fn resync_pipeline(
                                         if !dcols.is_empty() {
                                             let cols_csv: String = dcols.iter().map(|c| format!("`{}`", c.name)).collect::<Vec<_>>().join(", ");
                                             let bf_sql = format!(
-                                                "INSERT INTO `{ch_db}`.`{landing}` ({cols_csv}, `version`, `is_deleted`) SELECT {cols_csv}, 0, 0 FROM postgresql('{}:{}', '{}', '{}', '{}', '{}', '{}') SETTINGS session_timezone = 'UTC'",
+                                                "INSERT INTO `{ch_db}`.`{landing}` ({cols_csv}, `version`, `is_deleted`) SELECT {cols_csv}, 0, 0 FROM postgresql('{}:{}', '{}', '{}', '{}', '{}', '{}') SETTINGS session_timezone = 'UTC', max_block_size = 2000, postgresql_connection_pool_size = 1",
                                                 src_host, src_port,
                                                 src.database.replace('\'', "''"), raw_t.replace('\'', "''"),
                                                 src.username.replace('\'', "''"), src.password.replace('\'', "''"),
@@ -398,12 +398,12 @@ pub(super) async fn backfill_cdc_pipeline(
                     src.host, src.port, src.database, raw_t, src.username, src.password, schema
                 );
                 let sql = format!(
-                    "INSERT INTO `{ch_db}`.`{dest_tbl}` SELECT *, now64(3) AS sync_dt, 0 AS version, 0 AS is_deleted FROM {pg_fn} SETTINGS session_timezone = 'UTC'"
+                    "INSERT INTO `{ch_db}`.`{dest_tbl}` SELECT *, now64(3) AS sync_dt, 0 AS version, 0 AS is_deleted FROM {pg_fn} SETTINGS session_timezone = 'UTC', max_block_size = 2000, postgresql_connection_pool_size = 1"
                 );
                 match db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &sql).await {
                     Ok(_) => send_sse(&tx, format!("Backfilled table `{schema}.{raw_t}` -> `{dest_tbl}` OK.")),
                     Err(_) => {
-                        let fallback_sql = format!("INSERT INTO `{ch_db}`.`{dest_tbl}` SELECT *, 0 AS version, 0 AS is_deleted FROM {pg_fn} SETTINGS session_timezone = 'UTC'");
+                        let fallback_sql = format!("INSERT INTO `{ch_db}`.`{dest_tbl}` SELECT *, 0 AS version, 0 AS is_deleted FROM {pg_fn} SETTINGS session_timezone = 'UTC', max_block_size = 2000, postgresql_connection_pool_size = 1");
                         match db_drivers::clickhouse_execute_raw(&tgt, &state.ssh, &fallback_sql).await {
                             Ok(_) => send_sse(&tx, format!("Backfilled `{schema}.{raw_t}` -> `{dest_tbl}` OK.")),
                             Err(e2) => send_sse(&tx, format!("Note on `{schema}.{raw_t}`: {e2}")),
