@@ -967,7 +967,7 @@ pub async fn deploy_single_source_pipeline(
             remote_port: src_spec.port as u16,
         };
         let p = state.ssh.get_or_open_tunnel(&src_spec.id, &ssh_cfg).await?;
-        ("host.docker.internal".to_string(), p as i32)
+        ("127.0.0.1".to_string(), p as i32)
     } else {
         (src_spec.host.clone(), src_spec.port)
     };
@@ -1053,7 +1053,7 @@ pub async fn deploy_single_source_pipeline(
         });
         register_connector(state, &sink_conn_name, &pg_sink_cfg).await?;
     } else {
-        let ch_host = if tgt_spec.host == "localhost" || tgt_spec.host == "127.0.0.1" { "host.docker.internal" } else { &tgt_spec.host };
+        let ch_host = if tgt_spec.host == "localhost" || tgt_spec.host == "127.0.0.1" { "127.0.0.1" } else { &tgt_spec.host };
         let use_landing = !phys_tables.is_empty();
         let base_dbz = state.config.debezium_base_url.trim_end_matches('/');
         let mut merged_topics: Vec<String> = Vec::new();

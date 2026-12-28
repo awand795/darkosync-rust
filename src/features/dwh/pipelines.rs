@@ -255,14 +255,33 @@ pub(super) async fn add_source_to_pipeline(
             for id in &ids { merged.insert(id.clone()); }
             let csv = merged.into_iter().collect::<Vec<_>>().join(",");
             let _ = sqlx::query("UPDATE data_warehouse_pipelines SET source_connection_ids=$2 WHERE deploy_id=$1").bind(&deploy_id).bind(&csv).execute(&state.pg).await;
+            let mut failed = 0usize;
             if let Ok(tgt) = db_drivers::load_conn_spec_by_id(&state.pg, &tgt_id).await {
                 for id in &ids {
-                    if let Ok(src) = db_drivers::load_conn_spec_by_id(&state.pg, id).await {
-                        let _ = deploy_single_source_pipeline(&state, &src, &tgt, &query, &target_table, &ch_db, &deploy_id, &csv, &[], &tx).await;
+                    match db_drivers::load_conn_spec_by_id(&state.pg, id).await {
+                        Ok(src) => {
+                            if let Err(e) = deploy_single_source_pipeline(&state, &src, &tgt, &query, &target_table, &ch_db, &deploy_id, &csv, &[], &tx).await {
+                                failed += 1;
+                                tracing::error!("add_source_to_pipeline failed for {} ({}): {}", src.name, src.id, e);
+                                send_sse(&tx, format!("ERROR: Failed adding source [{}] ({}): {e}", src.name, src.id));
+                            }
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            tracing::error!("add_source_to_pipeline failed loading connection {}: {}", id, e);
+                            send_sse(&tx, format!("ERROR: Failed loading source connection {id}: {e}"));
+                        }
                     }
                 }
+            } else {
+                failed += 1;
+                send_sse(&tx, format!("ERROR: Target connection {tgt_id} not found."));
             }
-            send_sse(&tx, "✅ All selected source database(s) added to pipeline.");
+            if failed == 0 {
+                send_sse(&tx, "✅ All selected source database(s) added to pipeline.");
+            } else {
+                send_sse(&tx, format!("⚠️ Completed with {failed} error(s). Please check the ERROR lines above."));
+            }
         } else {
             send_sse(&tx, "ERROR: Pipeline metadata not found");
         }
