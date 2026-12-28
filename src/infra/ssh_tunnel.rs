@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -66,9 +66,21 @@ impl SshTunnelManager {
             map.remove(conn_id);
         }
 
+        let used_ports: HashSet<u16> = map
+            .iter()
+            .filter(|(k, _)| k.as_str() != conn_id)
+            .map(|(_, v)| v.local_port)
+            .collect();
+
         let local_port = match preferred_port {
-            Some(p) => p,
-            None => allocate_local_port()?,
+            Some(p) if !used_ports.contains(&p) => p,
+            Some(p) => {
+                tracing::warn!(
+                    "Preferred SSH tunnel port {p} for {conn_id} is already owned by another active tunnel; allocating a fresh port."
+                );
+                allocate_local_port(&used_ports)?
+            }
+            None => allocate_local_port(&used_ports)?,
         };
         let mut key_path_opt = None;
 
@@ -156,17 +168,22 @@ impl SshTunnelManager {
         };
 
         // Wait up to 6 seconds for local forward port to become ready
-        for _ in 0..30 {
+        for attempt in 0..30 {
             if let Ok(Some(status)) = active.child.try_wait() {
                 return Err(format!("SSH tunnel keluar dengan status {status}"));
             }
             if TcpStream::connect(("127.0.0.1", local_port)).await.is_ok() {
-                if conn_id != "test-temp" {
-                    map.insert(conn_id.to_string(), active);
-                } else {
-                    // For temporary test connections, keep it in map under test-temp so next call reuses/cleans it
-                    map.insert(conn_id.to_string(), active);
+                // Guard against another external process already holding `local_port`:
+                // give `ssh -o ExitOnForwardFailure=yes` a moment to exit if bind failed.
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
+                if let Ok(Some(status)) = active.child.try_wait() {
+                    return Err(format!(
+                        "SSH tunnel gagal bind port {local_port} (kemungkinan dipakai proses lain), keluar dengan status {status}"
+                    ));
+                }
+                map.insert(conn_id.to_string(), active);
                 return Ok(local_port);
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -177,13 +194,18 @@ impl SshTunnelManager {
     }
 }
 
-fn allocate_local_port() -> Result<u16, String> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("Gagal alokasi port lokal SSH: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("Gagal membaca port lokal: {e}"))?
-        .port();
-    drop(listener);
-    Ok(port)
+fn allocate_local_port(used_ports: &HashSet<u16>) -> Result<u16, String> {
+    for _ in 0..20 {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("Gagal alokasi port lokal SSH: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Gagal membaca port lokal: {e}"))?
+            .port();
+        drop(listener);
+        if !used_ports.contains(&port) {
+            return Ok(port);
+        }
+    }
+    Err("Gagal menemukan port lokal SSH yang bebas.".to_string())
 }
