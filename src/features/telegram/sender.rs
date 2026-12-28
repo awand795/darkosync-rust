@@ -400,7 +400,7 @@ fn compile_keyboard_rows(
                         .collect()
                 })
                 .unwrap_or_default();
-            let entry = if !sub_messages.is_empty() {
+            let mut entry = if !sub_messages.is_empty() {
                 json!({
                     "text": sub_messages[0],
                     "messages": sub_messages,
@@ -412,6 +412,23 @@ fn compile_keyboard_rows(
                     "reply_markup": { "inline_keyboard": sub_kb }
                 })
             };
+            if let Some(entry_obj) = entry.as_object_mut() {
+                for field in [
+                    "action_sql",
+                    "params",
+                    "confirm_text",
+                    "success_text",
+                    "empty_text",
+                    "allowed_chat_ids",
+                    "connection_id",
+                ] {
+                    if let Some(val) = det_obj.get(field) {
+                        if !val.is_null() {
+                            entry_obj.insert(field.to_string(), val.clone());
+                        }
+                    }
+                }
+            }
             indexed_details.insert(idx_key.clone(), entry);
         } else {
             let detail_text = detail_val
@@ -457,6 +474,7 @@ pub async fn prepare_interactive_reply_markup(
     chat_id: &str,
     recap_text: &str,
     row_map: &Map<String, Value>,
+    connection_id: Option<&str>,
 ) -> Option<Value> {
     let raw_buttons = parse_json_col(row_map, &["buttons", "reply_markup"])?;
     let rows_val = if let Some(ik) = raw_buttons.get("inline_keyboard").and_then(|v| v.as_array()) {
@@ -495,7 +513,7 @@ pub async fn prepare_interactive_reply_markup(
 
     let reply_markup = json!({ "inline_keyboard": keyboard_rows });
     let _ = sqlx::query(
-        "INSERT INTO telegram_interactive_messages (id, bot_id, chat_id, recap_text, reply_markup_json, button_details_json) VALUES ($1,$2,$3,$4,$5,$6)",
+        "INSERT INTO telegram_interactive_messages (id, bot_id, chat_id, recap_text, reply_markup_json, button_details_json, connection_id) VALUES ($1,$2,$3,$4,$5,$6,$7)",
     )
     .bind(msg_token)
     .bind(bot_id)
@@ -503,6 +521,7 @@ pub async fn prepare_interactive_reply_markup(
     .bind(recap_text)
     .bind(reply_markup.to_string())
     .bind(Value::Object(indexed_details).to_string())
+    .bind(connection_id.map(str::trim).filter(|s| !s.is_empty()))
     .execute(pg)
     .await;
 
@@ -989,6 +1008,7 @@ pub async fn execute_send_job(
                 &chat_id,
                 &msg,
                 row,
+                Some(&req.connection_id),
             )
             .await;
 

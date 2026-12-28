@@ -287,6 +287,7 @@ pub async fn execute_watcher_polling_cycle(state: &AppState, id: &str, manual: b
                 &cid,
                 &msg,
                 row_map,
+                w.connection_id.as_deref(),
             )
             .await;
             let mut task = json!({

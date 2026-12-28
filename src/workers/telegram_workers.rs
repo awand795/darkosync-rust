@@ -351,6 +351,7 @@ async fn handle_custom_command(
                         chat_id,
                         &msg,
                         row_map,
+                        Some(&conn_id),
                     )
                     .await;
                     let _ = send_telegram_message_with_markup(
@@ -516,9 +517,17 @@ async fn handle_interactive_callback(
         return;
     }
 
-    if let Some(rest) = data.strip_prefix("d:") {
+    let (confirmed, rest_opt) = if let Some(r) = data.strip_prefix("c:") {
+        (true, Some(r))
+    } else if let Some(r) = data.strip_prefix("d:") {
+        (false, Some(r))
+    } else {
+        (false, None)
+    };
+
+    if let Some(rest) = rest_opt {
         let Some((token, idx_key)) = rest.split_once(':') else { return };
-        let row = sqlx::query("SELECT button_details_json FROM telegram_interactive_messages WHERE id = $1 LIMIT 1")
+        let row = sqlx::query("SELECT button_details_json, connection_id FROM telegram_interactive_messages WHERE id = $1 LIMIT 1")
             .bind(token)
             .fetch_optional(&state.pg)
             .await
@@ -526,10 +535,268 @@ async fn handle_interactive_callback(
             .flatten();
         if let Some(r) = row {
             let details_str: String = r.try_get("button_details_json").unwrap_or_default();
+            let default_conn_id: Option<String> = r.try_get("connection_id").ok().flatten();
             let details: Value = serde_json::from_str(&details_str).unwrap_or(json!({}));
             let back_markup = json!({
                 "inline_keyboard": [[{ "text": back_label, "callback_data": format!("b:{token}") }]]
             });
+
+            // Dynamic action_sql execution (UPDATE / INSERT / DELETE / SELECT live)
+            if let Some(Value::Object(obj)) = details.get(idx_key) {
+                if let Some(action_sql) = obj
+                    .get("action_sql")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let allowed_raw = obj.get("allowed_chat_ids").and_then(|v| v.as_str());
+                    let allowed = crate::features::telegram::commands::parse_allowed_chat_ids(allowed_raw);
+                    if !allowed.is_empty() && !allowed.iter().any(|a| a == chat_id) {
+                        send_tg_json(
+                            &state.http,
+                            bot_token,
+                            "editMessageText",
+                            &json!({
+                                "chat_id": chat_id,
+                                "message_id": msg_id,
+                                "text": "⛔ Anda tidak memiliki akses untuk menjalankan aksi ini.",
+                                "parse_mode": "HTML",
+                                "reply_markup": back_markup
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
+
+                    if !confirmed {
+                        if let Some(confirm_text) = obj
+                            .get("confirm_text")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            send_tg_json(
+                                &state.http,
+                                bot_token,
+                                "editMessageText",
+                                &json!({
+                                    "chat_id": chat_id,
+                                    "message_id": msg_id,
+                                    "text": confirm_text,
+                                    "parse_mode": "HTML",
+                                    "reply_markup": {
+                                        "inline_keyboard": [[
+                                            { "text": "✅ Ya, Lanjutkan", "callback_data": format!("c:{token}:{idx_key}") },
+                                            { "text": "❌ Batal", "callback_data": format!("b:{token}") }
+                                        ]]
+                                    }
+                                }),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+
+                    let conn_id = obj
+                        .get("connection_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or(default_conn_id)
+                        .unwrap_or_default();
+
+                    if conn_id.is_empty() {
+                        send_tg_json(
+                            &state.http,
+                            bot_token,
+                            "editMessageText",
+                            &json!({
+                                "chat_id": chat_id,
+                                "message_id": msg_id,
+                                "text": "⚠️ Koneksi database tidak ditemukan untuk aksi ini.",
+                                "parse_mode": "HTML",
+                                "reply_markup": back_markup
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
+
+                    let spec = match db_drivers::load_conn_spec_by_id(&state.pg, &conn_id).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            send_tg_json(
+                                &state.http,
+                                bot_token,
+                                "editMessageText",
+                                &json!({
+                                    "chat_id": chat_id,
+                                    "message_id": msg_id,
+                                    "text": format!("⚠️ Gagal memuat koneksi database: {e}"),
+                                    "parse_mode": "HTML",
+                                    "reply_markup": back_markup
+                                }),
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+
+                    let contact = sqlx::query(
+                        "SELECT email, phone_number FROM telegram_contacts WHERE bot_id = $1 AND chat_id = $2 LIMIT 1",
+                    )
+                    .bind(bot_id)
+                    .bind(chat_id)
+                    .fetch_optional(&state.pg)
+                    .await
+                    .ok()
+                    .flatten();
+                    let user_email = contact
+                        .as_ref()
+                        .and_then(|c| c.try_get::<Option<String>, _>("email").ok().flatten())
+                        .unwrap_or_default();
+                    let user_hp = contact
+                        .as_ref()
+                        .and_then(|c| c.try_get::<Option<String>, _>("phone_number").ok().flatten())
+                        .unwrap_or_default();
+
+                    let mut params: HashMap<String, Value> = HashMap::new();
+                    if let Some(Value::Object(p_obj)) = obj.get("params") {
+                        for (k, v) in p_obj {
+                            params.insert(k.clone(), v.clone());
+                        }
+                    }
+                    params.insert("chat_id".to_string(), Value::String(chat_id.to_string()));
+                    params.insert("user_email".to_string(), Value::String(user_email));
+                    params.insert("user_hp".to_string(), Value::String(user_hp));
+
+                    let upper_sql = action_sql.to_ascii_uppercase();
+                    let is_read = upper_sql.starts_with("SELECT")
+                        || upper_sql.starts_with("WITH")
+                        || upper_sql.contains("RETURNING");
+                    let empty_text = obj
+                        .get("empty_text")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty());
+                    let success_text = obj
+                        .get("success_text")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty());
+
+                    match db_drivers::execute_named_sql(&spec, &state.ssh, action_sql, &params, !is_read).await {
+                        Ok(res) => {
+                            if is_read {
+                                if res.rows.is_empty() {
+                                    let txt = empty_text.unwrap_or("ℹ️ Tidak ada data yang ditemukan.");
+                                    send_tg_json(
+                                        &state.http,
+                                        bot_token,
+                                        "editMessageText",
+                                        &json!({
+                                            "chat_id": chat_id,
+                                            "message_id": msg_id,
+                                            "text": txt,
+                                            "parse_mode": "HTML",
+                                            "reply_markup": back_markup
+                                        }),
+                                    )
+                                    .await;
+                                } else {
+                                    let first = &res.rows[0];
+                                    let rendered = first
+                                        .get("pesan")
+                                        .map(db_drivers::json_scalar_to_string)
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| success_text.map(str::to_string))
+                                        .unwrap_or_else(|| "✅ Aksi berhasil dijalankan.".to_string());
+                                    let new_rm = prepare_interactive_reply_markup(
+                                        &state.pg,
+                                        bot_id,
+                                        chat_id,
+                                        &rendered,
+                                        first,
+                                        Some(&conn_id),
+                                    )
+                                    .await
+                                    .unwrap_or_else(|| back_markup.clone());
+                                    if rendered.len() <= 3900 {
+                                        send_tg_json(
+                                            &state.http,
+                                            bot_token,
+                                            "editMessageText",
+                                            &json!({
+                                                "chat_id": chat_id,
+                                                "message_id": msg_id,
+                                                "text": rendered,
+                                                "parse_mode": "HTML",
+                                                "reply_markup": new_rm
+                                            }),
+                                        )
+                                        .await;
+                                    } else {
+                                        let _ = send_telegram_message_with_markup(
+                                            &state.http,
+                                            &state.tg_rate_limiter,
+                                            bot_token,
+                                            chat_id,
+                                            &rendered,
+                                            Some(&new_rm),
+                                            3,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            } else {
+                                let affected = res
+                                    .rows
+                                    .first()
+                                    .and_then(|r| r.get("rowsAffected"))
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(0);
+                                let txt = if affected == 0 {
+                                    empty_text
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| "ℹ️ Tidak ada baris yang diperbarui.".to_string())
+                                } else {
+                                    success_text
+                                        .map(|s| s.replace("{{rows_affected}}", &affected.to_string()))
+                                        .unwrap_or_else(|| format!("✅ Berhasil dieksekusi ({affected} baris diperbarui)."))
+                                };
+                                send_tg_json(
+                                    &state.http,
+                                    bot_token,
+                                    "editMessageText",
+                                    &json!({
+                                        "chat_id": chat_id,
+                                        "message_id": msg_id,
+                                        "text": txt,
+                                        "parse_mode": "HTML",
+                                        "reply_markup": back_markup
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                        Err(e) => {
+                            send_tg_json(
+                                &state.http,
+                                bot_token,
+                                "editMessageText",
+                                &json!({
+                                    "chat_id": chat_id,
+                                    "message_id": msg_id,
+                                    "text": format!("⚠️ Gagal menjalankan aksi: {e}"),
+                                    "parse_mode": "HTML",
+                                    "reply_markup": back_markup
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                    return;
+                }
+            }
             let (multi_msgs, detail_text, target_markup) = match details.get(idx_key) {
                 Some(Value::Object(obj)) => {
                     let rm = obj.get("reply_markup").cloned().unwrap_or_else(|| back_markup.clone());
@@ -669,7 +936,7 @@ async fn process_telegram_update(
         let dedup = format!("{bot_id}:cq:{cq_id}");
         if !cq_id.is_empty() && mark_seen(seen, dedup).await && !chat_id.is_empty() {
             send_tg_json(&state.http, bot_token, "answerCallbackQuery", &json!({ "callback_query_id": cq_id })).await;
-            if data.starts_with("d:") || data.starts_with("b:") {
+            if data.starts_with("d:") || data.starts_with("b:") || data.starts_with("c:") {
                 handle_interactive_callback(state, bot_token, bot_id, &chat_id, cq_msg_id, data).await;
                 return;
             }
@@ -1521,6 +1788,7 @@ async fn run_single_pg_listener(
                             &target_cid,
                             &msg,
                             row_map,
+                            w_cur.connection_id.as_deref(),
                         )
                         .await;
                         let mut task = json!({

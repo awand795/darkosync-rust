@@ -694,9 +694,11 @@ async fn init_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
             recap_text TEXT NOT NULL,
             reply_markup_json TEXT NOT NULL,
             button_details_json TEXT NOT NULL,
+            connection_id VARCHAR(255),
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         "#,
+        "ALTER TABLE telegram_interactive_messages ADD COLUMN IF NOT EXISTS connection_id VARCHAR(255)",
         r#"
         CREATE TABLE IF NOT EXISTS telegram_bot_commands (
             id VARCHAR(64) PRIMARY KEY,
