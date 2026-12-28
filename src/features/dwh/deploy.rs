@@ -424,6 +424,71 @@ fn find_main_from_alias(from_onwards: &str) -> Option<String> {
     }
 }
 
+fn split_top_level_commas(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_backtick = false;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '\'' if !in_backtick => in_single = !in_single,
+            '`' if !in_single => in_backtick = !in_backtick,
+            '(' if !in_single && !in_backtick => depth += 1,
+            ')' if !in_single && !in_backtick => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            ',' if !in_single && !in_backtick && depth == 0 => {
+                parts.push(s[start..idx].to_string());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < s.len() {
+        parts.push(s[start..].to_string());
+    }
+    parts
+}
+
+fn coalesce_non_null_string_select_items(sql: &str, non_null_string_cols: &[String]) -> String {
+    if non_null_string_cols.is_empty() {
+        return sql.to_string();
+    }
+    let Some(from_pos) = find_top_level_kw(sql, 0, " FROM ") else {
+        return sql.to_string();
+    };
+    let select_part = &sql[..from_pos];
+    let from_onwards = &sql[from_pos..];
+    let trimmed_sel = select_part.trim_start();
+    if trimmed_sel.len() < 7 || !trimmed_sel[..6].eq_ignore_ascii_case("SELECT") {
+        return sql.to_string();
+    }
+    let body = &trimmed_sel[6..];
+    let items = split_top_level_commas(body);
+    let as_re = Regex::new(r"(?is)^(.*?)\s+AS\s+`?([a-zA-Z0-9_]+)`?\s*$").unwrap();
+    let new_items: Vec<String> = items
+        .into_iter()
+        .map(|raw_item| {
+            let item = raw_item.trim();
+            if let Some(caps) = as_re.captures(item) {
+                let expr = caps[1].trim();
+                let alias = caps[2].trim();
+                let is_target = non_null_string_cols.iter().any(|c| c.eq_ignore_ascii_case(alias));
+                let already_coalesced = expr.to_ascii_lowercase().starts_with("coalesce(")
+                    || expr.to_ascii_lowercase().starts_with("ifnull(");
+                if is_target && !already_coalesced && !expr.is_empty() {
+                    return format!("coalesce({expr}, '') AS {alias}");
+                }
+            }
+            item.to_string()
+        })
+        .collect();
+    format!("SELECT {}{}", new_items.join(", "), from_onwards)
+}
+
 fn inject_mv_metadata_cols(
     sql: &str,
     ch_db: &str,
@@ -870,6 +935,14 @@ pub async fn deploy_single_source_pipeline(
             }
 
             // Pass 2: Create all rotated Materialized Views (all landing tables now exist)
+            let non_null_str_pks: Vec<String> = composite_pks
+                .iter()
+                .filter(|c| {
+                    let ty = col_types.get(&c.to_ascii_lowercase()).map(String::as_str).unwrap_or("String");
+                    ty == "String"
+                })
+                .cloned()
+                .collect();
             for (pt, landing) in &table_to_landing {
                 if let Some(dcols) = table_cols_map.get(pt) {
                     let lpks = table_pks_map.get(pt).cloned().unwrap_or_else(|| vec![dcols.first().map(|c| c.name.clone()).unwrap_or_else(|| "id".into())]);
@@ -877,7 +950,8 @@ pub async fn deploy_single_source_pipeline(
                     let ch_rewritten = rewrite_sql_for_clickhouse(&inlined, ch_db, &table_to_landing);
                     let rotated = rotate_query_for_trigger(&ch_rewritten, landing);
                     let with_meta = inject_mv_metadata_cols(&rotated, ch_db, landing, &cols, phys_tables.len());
-                    let rewritten = add_primary_pk_filters_to_where(&with_meta, ch_db, landing, &lpks, phys_tables.len());
+                    let with_coalesce = coalesce_non_null_string_select_items(&with_meta, &non_null_str_pks);
+                    let rewritten = add_primary_pk_filters_to_where(&with_coalesce, ch_db, landing, &lpks, phys_tables.len());
                     let mv_name = format!("mv_{clean_target}_{landing}");
                     let _ = db_drivers::clickhouse_execute_raw(
                         tgt_spec,
@@ -930,7 +1004,10 @@ pub async fn deploy_single_source_pipeline(
                             src_spec.password.replace('\'', "''"),
                             src_sc.replace('\'', "''"),
                         );
-                        let _ = db_drivers::clickhouse_execute_raw(tgt_spec, &state.ssh, &bf_sql).await;
+                        if let Err(e) = db_drivers::clickhouse_execute_raw(tgt_spec, &state.ssh, &bf_sql).await {
+                            tracing::warn!("Initial backfill `{ch_db}`.`{landing}` failed: {e}");
+                            send_sse(tx, format!("WARN: Initial backfill `{landing}` failed: {e}"));
+                        }
                     }
                 }
             }
