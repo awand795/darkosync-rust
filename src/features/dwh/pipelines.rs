@@ -262,8 +262,8 @@ pub(super) async fn add_source_to_pipeline(
                         Ok(src) => {
                             if let Err(e) = deploy_single_source_pipeline(&state, &src, &tgt, &query, &target_table, &ch_db, &deploy_id, &csv, &[], &tx).await {
                                 failed += 1;
-                                tracing::error!("add_source_to_pipeline failed for {} ({}): {}", src.name, src.id, e);
-                                send_sse(&tx, format!("ERROR: Failed adding source [{}] ({}): {e}", src.name, src.id));
+                                tracing::error!("add_source_to_pipeline failed for {} ({}): {}", src.database, src.id, e);
+                                send_sse(&tx, format!("ERROR: Failed adding source [{}] ({}): {e}", src.database, src.id));
                             }
                         }
                         Err(e) => {
