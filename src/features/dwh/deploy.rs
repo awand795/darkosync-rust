@@ -143,9 +143,13 @@ pub fn extract_cte_names(query: &str) -> HashSet<String> {
 
 pub fn extract_query_tables(query: &str) -> HashSet<String> {
     let ctes = extract_cte_names(query);
+    // Strip EXTRACT(... FROM expr), TRIM(... FROM expr), and SUBSTRING(... FROM expr)
+    // so column references after FROM inside those scalar functions are not mistaken for tables.
+    let fn_from_re = Regex::new(r"(?is)\b(?:extract|trim|substring)\s*\([^)]*\)").unwrap();
+    let scrubbed = fn_from_re.replace_all(query, "");
     let re = Regex::new(r"(?i)\b(?:from|join)\s+([a-zA-Z0-9_.\x22]+)").unwrap();
     let mut set = HashSet::new();
-    for cap in re.captures_iter(query) {
+    for cap in re.captures_iter(&scrubbed) {
         if let Some(m) = cap.get(1) {
             let cleaned = m.as_str().replace('"', "");
             if cleaned.starts_with('(') || ctes.contains(&cleaned.to_ascii_lowercase()) {
