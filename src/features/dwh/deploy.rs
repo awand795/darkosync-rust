@@ -1116,7 +1116,24 @@ pub async fn deploy_single_source_pipeline(
         let _ = db_drivers::execute_statement(src_spec, &state.ssh, "ALTER SYSTEM SET max_slot_wal_keep_size = '500MB'").await;
         let _ = db_drivers::execute_statement(src_spec, &state.ssh, "SELECT pg_reload_conf()").await;
         for tbl in &phys_tables {
-            let _ = db_drivers::execute_statement(src_spec, &state.ssh, &format!("SET lock_timeout = '3s'; ALTER TABLE {tbl} REPLICA IDENTITY FULL")).await;
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                db_drivers::execute_statement(
+                    src_spec,
+                    &state.ssh,
+                    &format!("ALTER TABLE {tbl} REPLICA IDENTITY FULL"),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    send_sse(tx, format!("WARN: Failed setting REPLICA IDENTITY FULL on `{tbl}`: {e}"));
+                }
+                Err(_) => {
+                    send_sse(tx, format!("WARN: Timed out (10s) setting REPLICA IDENTITY FULL on `{tbl}` (table may be locked)."));
+                }
+            }
             let _ = db_drivers::execute_statement(src_spec, &state.ssh, &format!("ALTER PUBLICATION {pub_name} ADD TABLE {tbl}")).await;
         }
         if need_recreate_slot {
