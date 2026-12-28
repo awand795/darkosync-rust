@@ -643,7 +643,27 @@ pub async fn deploy_single_source_pipeline(
     } else {
         format!("SELECT * FROM ({cleaned_query}) _dwh_q LIMIT 1")
     };
-    let (cols, _) = db_drivers::execute_query_rows(src_spec, &state.ssh, &preview_sql).await?;
+    let (mut cols, _) = db_drivers::execute_query_rows(src_spec, &state.ssh, &preview_sql).await?;
+    if cols.is_empty() && db_drivers::normalized_driver(&tgt_spec.db_type) == "clickhouse" {
+        let ch_cols_sql = format!(
+            "SELECT name FROM system.columns WHERE database = '{}' AND table = '{}' ORDER BY position",
+            ch_db.replace('\'', "''"),
+            clean_target.replace('\'', "''"),
+        );
+        if let Ok(val) = db_drivers::clickhouse_query_json(tgt_spec, &state.ssh, &ch_cols_sql).await {
+            if let Some(arr) = val["data"].as_array() {
+                cols = arr
+                    .iter()
+                    .filter_map(|row| row["name"].as_str())
+                    .filter(|n| !n.eq_ignore_ascii_case("sync_dt") && !n.eq_ignore_ascii_case("version") && !n.eq_ignore_ascii_case("is_deleted"))
+                    .map(str::to_string)
+                    .collect();
+                if !cols.is_empty() {
+                    send_sse(tx, format!("Source [{base_name}] has 0 rows; reusing {} column(s) from `{ch_db}`.`{clean_target}`.", cols.len()));
+                }
+            }
+        }
+    }
     if cols.is_empty() {
         return Err("Query returned 0 columns".into());
     }
