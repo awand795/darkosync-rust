@@ -62,8 +62,7 @@ impl SshTunnelManager {
             if alive {
                 return Ok(existing.local_port);
             }
-            let _ = existing.child.kill().await;
-            let _ = existing.child.wait().await;
+            kill_tunnel_group(&mut existing.child).await;
             map.remove(conn_id);
         }
 
@@ -74,12 +73,24 @@ impl SshTunnelManager {
             .collect();
 
         let local_port = match preferred_port {
-            Some(p) if !used_ports.contains(&p) => p,
+            Some(p) if !used_ports.contains(&p) => {
+                // Verify no external process is already bound to `p` before spawning autossh.
+                match TcpListener::bind(("0.0.0.0", p)) {
+                    Ok(listener) => {
+                        drop(listener);
+                        p
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Preferred SSH tunnel port {p} for {conn_id} is already bound by an external process ({e}); refusing to hijack or leak a tunnel."
+                        ));
+                    }
+                }
+            }
             Some(p) => {
-                tracing::warn!(
-                    "Preferred SSH tunnel port {p} for {conn_id} is already owned by another active tunnel; allocating a fresh port."
-                );
-                allocate_local_port(&used_ports)?
+                return Err(format!(
+                    "Preferred SSH tunnel port {p} for {conn_id} is already owned by another active tunnel; fix the connector's database.port to a unique port."
+                ));
             }
             None => allocate_local_port(&used_ports)?,
         };
@@ -139,19 +150,21 @@ impl SshTunnelManager {
             args.push(target);
             key_path_opt = Some(key_path);
 
-            Command::new("autossh")
-                .env("AUTOSSH_GATETIME", "0")
+            let mut cmd = Command::new("autossh");
+            cmd.env("AUTOSSH_GATETIME", "0")
                 .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
+                .kill_on_drop(true);
+            #[cfg(unix)]
+            cmd.process_group(0);
+            cmd.spawn()
                 .map_err(|e| format!("Gagal menjalankan autossh: {e}"))?
         } else {
             args.push(target);
-            Command::new("sshpass")
-                .env("AUTOSSH_GATETIME", "0")
+            let mut cmd = Command::new("sshpass");
+            cmd.env("AUTOSSH_GATETIME", "0")
                 .arg("-p")
                 .arg(&cfg.ssh_password)
                 .arg("autossh")
@@ -159,8 +172,10 @@ impl SshTunnelManager {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
+                .kill_on_drop(true);
+            #[cfg(unix)]
+            cmd.process_group(0);
+            cmd.spawn()
                 .map_err(|e| format!("Gagal menjalankan sshpass/autossh: {e}"))?
         };
 
@@ -192,10 +207,27 @@ impl SshTunnelManager {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
-        let _ = active.child.kill().await;
-        let _ = active.child.wait().await;
+        kill_tunnel_group(&mut active.child).await;
         Err("SSH tunnel timeout menunggu port lokal terbuka.".to_string())
     }
+}
+
+async fn kill_tunnel_group(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // Kill the entire process group (autossh + spawned /usr/bin/ssh child)
+        // so stale child ssh processes never remain orphaned holding ports.
+        let _ = Command::new("kill")
+            .arg("-9")
+            .arg(format!("-{pid}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 fn allocate_local_port(used_ports: &HashSet<u16>) -> Result<u16, String> {
