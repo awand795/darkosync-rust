@@ -2,6 +2,7 @@ services:
   backend:
     image: awandadarkotech/darkosync-backend-rust:latest
     container_name: darkosync-backend-rust
+    init: true
     restart: unless-stopped
     network_mode: "host"
     environment:

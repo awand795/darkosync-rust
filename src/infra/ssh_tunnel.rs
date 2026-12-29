@@ -63,6 +63,7 @@ impl SshTunnelManager {
                 return Ok(existing.local_port);
             }
             let _ = existing.child.kill().await;
+            let _ = existing.child.wait().await;
             map.remove(conn_id);
         }
 
@@ -144,6 +145,7 @@ impl SshTunnelManager {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
+                .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| format!("Gagal menjalankan autossh: {e}"))?
         } else {
@@ -157,6 +159,7 @@ impl SshTunnelManager {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
+                .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| format!("Gagal menjalankan sshpass/autossh: {e}"))?
         };
@@ -190,6 +193,7 @@ impl SshTunnelManager {
         }
 
         let _ = active.child.kill().await;
+        let _ = active.child.wait().await;
         Err("SSH tunnel timeout menunggu port lokal terbuka.".to_string())
     }
 }
