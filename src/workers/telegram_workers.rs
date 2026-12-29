@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::features::telegram::sender::{
     enqueue_telegram_task, insert_telegram_log, prepare_interactive_reply_markup,
-    render_telegram_template, resolve_recipient_targets, send_telegram_message_with_markup,
-    SendOutcome,
+    prepare_interactive_reply_markup_with_parent, render_telegram_template,
+    resolve_recipient_targets, send_telegram_message_with_markup, SendOutcome,
 };
 use crate::features::telegram::{execute_watcher_polling_cycle, row_to_watcher};
 use crate::features::AppState;
@@ -710,16 +710,17 @@ async fn handle_interactive_callback(
                                         .filter(|s| !s.trim().is_empty())
                                         .or_else(|| success_text.map(str::to_string))
                                         .unwrap_or_else(|| "✅ Aksi berhasil dijalankan.".to_string());
-                                    let new_rm = prepare_interactive_reply_markup(
+                                    let new_rm = prepare_interactive_reply_markup_with_parent(
                                         &state.pg,
                                         bot_id,
                                         chat_id,
                                         &rendered,
                                         first,
                                         Some(&conn_id),
+                                        Some(token),
                                     )
                                     .await
-                                    .unwrap_or_else(|| back_markup.clone());
+                                    .unwrap_or_else(|| json!({ "inline_keyboard": [] }));
                                     if rendered.len() <= 3900 {
                                         send_tg_json(
                                             &state.http,

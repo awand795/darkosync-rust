@@ -1,6 +1,5 @@
 ﻿use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures_util::TryStreamExt;
-use regex::Regex;
 use rust_decimal::Decimal;
 use serde_json::{json, Map, Value};
 use sqlx::mysql::MySqlRow;
@@ -420,59 +419,114 @@ pub async fn execute_named_sql(
     }
 }
 
+/// Replaces `:param_name` while safely skipping single-quoted strings (`'...'`),
+/// PostgreSQL dollar-quoted strings (`$tag$...$tag$` / `$$...$$`), and `::type` casts.
+fn scan_replace_named_params<F>(sql: &str, mut on_param: F) -> String
+where
+    F: FnMut(&str, &mut String),
+{
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(len);
+
+    while i < len {
+        let b = bytes[i];
+        // Single-quoted string literal (handles '' escapes)
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        // PostgreSQL dollar-quoted string literal ($tag$...$tag$ or $$...$$)
+        if b == b'$' {
+            let mut j = i + 1;
+            if j < len && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                j += 1;
+                while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+            }
+            if j < len && bytes[j] == b'$' {
+                let tag = &sql[i..=j];
+                if let Some(rel_end) = sql[j + 1..].find(tag) {
+                    let end = j + 1 + rel_end + tag.len();
+                    out.push_str(&sql[i..end]);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        // PostgreSQL ::type cast
+        if b == b':' && i + 1 < len && bytes[i + 1] == b':' {
+            let start = i;
+            i += 2;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        // Named parameter :param_name
+        if b == b':' && i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+            let name_start = i + 1;
+            let mut j = name_start + 1;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let name = &sql[name_start..j];
+            on_param(name, &mut out);
+            i = j;
+            continue;
+        }
+        // Advance by one UTF-8 char
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn bind_named_parameters(sql: &str, params: &HashMap<String, Value>, driver: &str) -> (String, Vec<Value>) {
-    let re = Regex::new(r"(?s)'[^']*'|::[a-zA-Z_][a-zA-Z0-9_]*|:([a-zA-Z_][a-zA-Z0-9_]*)").unwrap();
     let mut bound = Vec::new();
     let mut param_indices: HashMap<String, usize> = HashMap::new();
-    let mut out = String::with_capacity(sql.len());
-    let mut last_end = 0;
-
-    for caps in re.captures_iter(sql) {
-        let m = caps.get(0).unwrap();
-        out.push_str(&sql[last_end..m.start()]);
-        if let Some(name_m) = caps.get(1) {
-            let name = name_m.as_str();
-            let val = params.get(name).cloned().unwrap_or(Value::Null);
-            if driver == "postgresql" {
-                let idx = if let Some(&existing) = param_indices.get(name) {
-                    existing
-                } else {
-                    bound.push(val);
-                    let new_idx = bound.len();
-                    param_indices.insert(name.to_string(), new_idx);
-                    new_idx
-                };
-                out.push_str(&format!("${idx}"));
+    let out = scan_replace_named_params(sql, |name, out| {
+        let val = params.get(name).cloned().unwrap_or(Value::Null);
+        if driver == "postgresql" {
+            let idx = if let Some(&existing) = param_indices.get(name) {
+                existing
             } else {
                 bound.push(val);
-                out.push('?');
-            }
+                let new_idx = bound.len();
+                param_indices.insert(name.to_string(), new_idx);
+                new_idx
+            };
+            out.push_str(&format!("${idx}"));
         } else {
-            out.push_str(m.as_str());
+            bound.push(val);
+            out.push('?');
         }
-        last_end = m.end();
-    }
-    out.push_str(&sql[last_end..]);
+    });
     (out, bound)
 }
 
 pub fn inline_named_literals(sql: &str, params: &HashMap<String, Value>) -> String {
-    let re = Regex::new(r"(?s)'[^']*'|::[a-zA-Z_][a-zA-Z0-9_]*|:([a-zA-Z_][a-zA-Z0-9_]*)").unwrap();
-    let mut out = String::with_capacity(sql.len());
-    let mut last_end = 0;
-    for caps in re.captures_iter(sql) {
-        let m = caps.get(0).unwrap();
-        out.push_str(&sql[last_end..m.start()]);
-        if let Some(name_m) = caps.get(1) {
-            let val = params.get(name_m.as_str()).cloned().unwrap_or(Value::Null);
-            out.push_str(&value_to_sql_literal(&val));
-        } else {
-            out.push_str(m.as_str());
-        }
-        last_end = m.end();
-    }
-    out.push_str(&sql[last_end..]);
-    out
+    scan_replace_named_params(sql, |name, out| {
+        let val = params.get(name).cloned().unwrap_or(Value::Null);
+        out.push_str(&value_to_sql_literal(&val));
+    })
 }
 
 pub fn value_to_sql_literal(v: &Value) -> String {

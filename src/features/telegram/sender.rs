@@ -326,6 +326,7 @@ fn compile_keyboard_rows(
     rows_val: &[Value],
     raw_details: &Map<String, Value>,
     msg_token: &str,
+    back_token: &str,
     key_to_idx: &mut HashMap<String, String>,
     indexed_details: &mut Map<String, Value>,
     next_idx: &mut usize,
@@ -346,7 +347,7 @@ fn compile_keyboard_rows(
             .unwrap_or(text)
             .trim();
         if key == "__back__" {
-            return Some(json!({ "text": text, "callback_data": format!("b:{msg_token}") }));
+            return Some(json!({ "text": text, "callback_data": format!("b:{back_token}") }));
         }
         let lower_key = key.to_lowercase();
         if let Some(existing_idx) = key_to_idx.get(&lower_key) {
@@ -372,22 +373,15 @@ fn compile_keyboard_rows(
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mut sub_kb = compile_keyboard_rows(
+            let sub_kb = compile_keyboard_rows(
                 &sub_rows_raw,
                 raw_details,
+                msg_token,
                 msg_token,
                 key_to_idx,
                 indexed_details,
                 next_idx,
             );
-            let has_back = sub_rows_raw.iter().any(|r| {
-                r.as_array()
-                    .map(|arr| arr.iter().any(|b| b.get("key").and_then(|v| v.as_str()) == Some("__back__")))
-                    .unwrap_or(false)
-            });
-            if !has_back {
-                sub_kb.push(json!([{ "text": "⬅️ Kembali ke Rekap", "callback_data": format!("b:{msg_token}") }]));
-            }
             let sub_messages: Vec<String> = det_obj
                 .get("messages")
                 .and_then(|v| v.as_array())
@@ -476,6 +470,27 @@ pub async fn prepare_interactive_reply_markup(
     row_map: &Map<String, Value>,
     connection_id: Option<&str>,
 ) -> Option<Value> {
+    prepare_interactive_reply_markup_with_parent(
+        pg,
+        bot_id,
+        chat_id,
+        recap_text,
+        row_map,
+        connection_id,
+        None,
+    )
+    .await
+}
+
+pub async fn prepare_interactive_reply_markup_with_parent(
+    pg: &PgPool,
+    bot_id: &str,
+    chat_id: &str,
+    recap_text: &str,
+    row_map: &Map<String, Value>,
+    connection_id: Option<&str>,
+    parent_token: Option<&str>,
+) -> Option<Value> {
     let raw_buttons = parse_json_col(row_map, &["buttons", "reply_markup"])?;
     let rows_val = if let Some(ik) = raw_buttons.get("inline_keyboard").and_then(|v| v.as_array()) {
         ik.clone()
@@ -498,10 +513,12 @@ pub async fn prepare_interactive_reply_markup(
     let mut key_to_idx = HashMap::new();
     let mut next_idx: usize = 0;
 
+    let back_token = parent_token.unwrap_or(msg_token);
     let keyboard_rows = compile_keyboard_rows(
         &rows_val,
         &raw_details,
         msg_token,
+        back_token,
         &mut key_to_idx,
         &mut indexed_details,
         &mut next_idx,
