@@ -1134,7 +1134,24 @@ pub async fn deploy_single_source_pipeline(
                     send_sse(tx, format!("WARN: Timed out (10s) setting REPLICA IDENTITY FULL on `{tbl}` (table may be locked)."));
                 }
             }
-            let _ = db_drivers::execute_statement(src_spec, &state.ssh, &format!("ALTER PUBLICATION {pub_name} ADD TABLE {tbl}")).await;
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                db_drivers::execute_statement(
+                    src_spec,
+                    &state.ssh,
+                    &format!("ALTER PUBLICATION {pub_name} ADD TABLE {tbl}"),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    send_sse(tx, format!("WARN: Failed adding `{tbl}` to publication `{pub_name}`: {e}"));
+                }
+                Err(_) => {
+                    send_sse(tx, format!("WARN: Timed out (10s) adding `{tbl}` to publication `{pub_name}` (table may be locked)."));
+                }
+            }
         }
         if need_recreate_slot {
             let _ = state.http.delete(format!("{base_dbz}/connectors/{src_conn_name}")).send().await;
