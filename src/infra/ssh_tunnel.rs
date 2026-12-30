@@ -20,9 +20,21 @@ pub struct SshTunnelConfig {
 }
 
 struct ActiveTunnel {
+    target_key: String,
     local_port: u16,
     child: Child,
     _key_path: Option<PathBuf>,
+}
+
+fn tunnel_target_key(cfg: &SshTunnelConfig) -> String {
+    format!(
+        "{}@{}:{}->{}:{}",
+        cfg.ssh_username.trim(),
+        cfg.ssh_host.trim().to_ascii_lowercase(),
+        cfg.ssh_port,
+        cfg.remote_host.trim().to_ascii_lowercase(),
+        cfg.remote_port
+    )
 }
 
 #[derive(Clone)]
@@ -51,10 +63,13 @@ impl SshTunnelManager {
         cfg: &SshTunnelConfig,
         preferred_port: Option<u16>,
     ) -> Result<u16, String> {
+        let target_key = tunnel_target_key(cfg);
         let mut map = self.tunnels.lock().await;
         if let Some(existing) = map.get_mut(conn_id) {
             let port_matches = preferred_port.map(|p| existing.local_port == p).unwrap_or(true);
+            let target_matches = existing.target_key == target_key;
             let alive = port_matches
+                && target_matches
                 && matches!(existing.child.try_wait(), Ok(None))
                 && TcpStream::connect(("127.0.0.1", existing.local_port))
                     .await
@@ -64,6 +79,30 @@ impl SshTunnelManager {
             }
             kill_tunnel_group(&mut existing.child).await;
             map.remove(conn_id);
+        }
+
+        // For dynamic (non-pinned) callers, reuse any healthy existing tunnel
+        // pointing to the exact same SSH bastion + remote RDS host:port.
+        if preferred_port.is_none() {
+            let mut stale_key: Option<String> = None;
+            for (k, existing) in map.iter_mut() {
+                if existing.target_key == target_key {
+                    let alive = matches!(existing.child.try_wait(), Ok(None))
+                        && TcpStream::connect(("127.0.0.1", existing.local_port))
+                            .await
+                            .is_ok();
+                    if alive {
+                        return Ok(existing.local_port);
+                    }
+                    stale_key = Some(k.clone());
+                    break;
+                }
+            }
+            if let Some(k) = stale_key {
+                if let Some(mut stale) = map.remove(&k) {
+                    kill_tunnel_group(&mut stale.child).await;
+                }
+            }
         }
 
         let used_ports: HashSet<u16> = map
@@ -92,7 +131,7 @@ impl SshTunnelManager {
                     "Preferred SSH tunnel port {p} for {conn_id} is already owned by another active tunnel; fix the connector's database.port to a unique port."
                 ));
             }
-            None => allocate_local_port(&used_ports)?,
+            None => allocate_deterministic_port(&target_key, &used_ports)?,
         };
         let mut key_path_opt = None;
 
@@ -180,6 +219,7 @@ impl SshTunnelManager {
         };
 
         let mut active = ActiveTunnel {
+            target_key,
             local_port,
             child,
             _key_path: key_path_opt,
@@ -230,7 +270,28 @@ async fn kill_tunnel_group(child: &mut Child) {
     let _ = child.wait().await;
 }
 
-fn allocate_local_port(used_ports: &HashSet<u16>) -> Result<u16, String> {
+/// Deterministic port allocation using FNV-1a hash of the target key
+/// into range 43100..=44999 (avoiding collisions across restarts).
+/// Falls back to OS ephemeral port only if all probed slots are occupied.
+fn allocate_deterministic_port(target_key: &str, used_ports: &HashSet<u16>) -> Result<u16, String> {
+    const BASE: u16 = 43100;
+    const SPAN: u16 = 1900; // 43100..=44999
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in target_key.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let start_offset = (hash % (SPAN as u64)) as u16;
+    for step in 0..32u16 {
+        let port = BASE + ((start_offset + step) % SPAN);
+        if used_ports.contains(&port) {
+            continue;
+        }
+        if let Ok(listener) = TcpListener::bind(("0.0.0.0", port)) {
+            drop(listener);
+            return Ok(port);
+        }
+    }
     for _ in 0..20 {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("Gagal alokasi port lokal SSH: {e}"))?;
