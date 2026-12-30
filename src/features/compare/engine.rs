@@ -395,3 +395,122 @@ pub async fn schema_compare_table(
     })
 }
 
+/// Merge rows fetched from multiple source connections using the same query.
+/// Rows sharing the same primary key(s) have their numeric non-PK columns summed
+/// (ideal for count/aggregate reconciliation across sharded PT databases like P008 CMU+CMU2+CMU3).
+pub fn merge_multi_source_rows(
+    datasets: Vec<(Vec<String>, Vec<Map<String, Value>>)>,
+    primary_keys: &[String],
+) -> (Vec<String>, Vec<Map<String, Value>>) {
+    if datasets.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if datasets.len() == 1 {
+        return datasets.into_iter().next().unwrap();
+    }
+
+    let mut cols: Vec<String> = Vec::new();
+    for (dc, _) in &datasets {
+        for c in dc {
+            if !cols.iter().any(|existing| existing.eq_ignore_ascii_case(c)) {
+                cols.push(c.clone());
+            }
+        }
+    }
+
+    let key_cols: Vec<String> = if !primary_keys.is_empty() {
+        primary_keys.to_vec()
+    } else if let Some(first_col) = cols.first() {
+        vec![first_col.clone()]
+    } else {
+        Vec::new()
+    };
+
+    let is_key_col = |name: &str| -> bool {
+        key_cols.iter().any(|k| k.eq_ignore_ascii_case(name))
+    };
+
+    let mut merged: Vec<Map<String, Value>> = Vec::new();
+    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+
+    for (_, rows) in datasets {
+        for row in rows {
+            let key = if key_cols.is_empty() {
+                String::new()
+            } else {
+                key_cols
+                    .iter()
+                    .map(|k| {
+                        row.iter()
+                            .find(|(rk, _)| rk.eq_ignore_ascii_case(k))
+                            .map(|(_, v)| norm_scalar(v))
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("||")
+            };
+
+            if let Some(&idx) = key_to_idx.get(&key) {
+                let target_row = &mut merged[idx];
+                for (k, v) in row {
+                    if is_key_col(&k) {
+                        continue;
+                    }
+                    let existing_key = target_row
+                        .keys()
+                        .find(|ek| ek.eq_ignore_ascii_case(&k))
+                        .cloned();
+                    if let Some(ek) = existing_key {
+                        let cur = target_row.get(&ek).cloned().unwrap_or(Value::Null);
+                        let sum_val = match (parse_num(&cur), parse_num(&v)) {
+                            (Some((ia, fa, is_int_a)), Some((ib, fb, is_int_b))) => {
+                                if is_int_a && is_int_b {
+                                    json!(ia + ib)
+                                } else {
+                                    json!(fa + fb)
+                                }
+                            }
+                            _ => cur,
+                        };
+                        target_row.insert(ek, sum_val);
+                    } else {
+                        target_row.insert(k, v);
+                    }
+                }
+            } else {
+                let idx = merged.len();
+                key_to_idx.insert(key, idx);
+                merged.push(row);
+            }
+        }
+    }
+
+    (cols, merged)
+}
+
+fn parse_num(v: &Value) -> Option<(i64, f64, bool)> {
+    match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some((i, i as f64, true))
+            } else {
+                n.as_f64().map(|f| (f as i64, f, false))
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if let Ok(i) = t.parse::<i64>() {
+                Some((i, i as f64, true))
+            } else if let Ok(f) = t.parse::<f64>() {
+                Some((f as i64, f, false))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+

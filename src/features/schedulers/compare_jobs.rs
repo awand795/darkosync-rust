@@ -366,6 +366,25 @@ fn parse_str_array(raw: Option<&str>) -> Vec<String> {
     s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect()
 }
 
+async fn execute_multi_source_query(
+    src_specs: &[db_drivers::TargetConnSpec],
+    ssh_mgr: &crate::infra::ssh_tunnel::SshTunnelManager,
+    sql: &str,
+    pks: &[String],
+) -> Result<(Vec<String>, Vec<serde_json::Map<String, Value>>), String> {
+    if src_specs.len() == 1 {
+        return db_drivers::execute_query_rows(&src_specs[0], ssh_mgr, sql).await;
+    }
+    let mut datasets = Vec::with_capacity(src_specs.len());
+    for spec in src_specs {
+        let res = db_drivers::execute_query_rows(spec, ssh_mgr, sql)
+            .await
+            .map_err(|e| format!("[{}] {}", spec.database, e))?;
+        datasets.push(res);
+    }
+    Ok(compare_engine::merge_multi_source_rows(datasets, pks))
+}
+
 pub async fn execute_compare_job(state: AppState, schedule_id: String) {
     let Ok(Some(row)) = sqlx::query("SELECT * FROM schedules WHERE id = $1")
         .bind(&schedule_id)
@@ -421,13 +440,27 @@ pub async fn execute_compare_job(state: AppState, schedule_id: String) {
     let mut details = Vec::new();
     let mut job_err: Option<String> = None;
 
-    let mut src_spec_opt = match db_drivers::load_conn_spec_by_id(&state.pg, &sched.source_connection_id).await {
-        Ok(s) => Some(s),
-        Err(e) => {
-            job_err = Some(e);
-            None
+    let src_ids: Vec<String> = sched
+        .source_connection_id
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut src_specs: Vec<db_drivers::TargetConnSpec> = Vec::new();
+    if src_ids.is_empty() {
+        job_err = Some("source_connection_id kosong.".to_string());
+    } else {
+        for sid in &src_ids {
+            match db_drivers::load_conn_spec_by_id(&state.pg, sid).await {
+                Ok(s) => src_specs.push(s),
+                Err(e) => {
+                    job_err = Some(e);
+                    break;
+                }
+            }
         }
-    };
+    }
     let tgt_spec = if job_err.is_none() {
         match db_drivers::load_conn_spec_by_id(&state.pg, &sched.target_connection_id).await {
             Ok(s) => Some(s),
@@ -441,7 +474,7 @@ pub async fn execute_compare_job(state: AppState, schedule_id: String) {
     };
 
     if job_err.is_none() {
-        let src_spec = src_spec_opt.take().unwrap();
+        let src_spec = &src_specs[0];
         let tgt_spec = tgt_spec.unwrap();
         let mappings: Vec<Value> = sched
             .mappings
@@ -527,13 +560,13 @@ pub async fn execute_compare_job(state: AppState, schedule_id: String) {
                 .unwrap_or_else(|| parse_str_array(sched.exclude_columns.as_deref()));
 
             let mut res_pair = (
-                db_drivers::execute_query_rows(&src_spec, &state.ssh, &q_src).await,
+                execute_multi_source_query(&src_specs, &state.ssh, &q_src, &pks).await,
                 db_drivers::execute_query_rows(&tgt_spec, &state.ssh, &q_tgt).await,
             );
             if res_pair.0.is_err() || res_pair.1.is_err() {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 res_pair = (
-                    db_drivers::execute_query_rows(&src_spec, &state.ssh, &q_src).await,
+                    execute_multi_source_query(&src_specs, &state.ssh, &q_src, &pks).await,
                     db_drivers::execute_query_rows(&tgt_spec, &state.ssh, &q_tgt).await,
                 );
             }

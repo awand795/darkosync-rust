@@ -382,11 +382,25 @@ async fn run_compare_internal(
     body: &Value,
     limit_override: Option<(usize, usize)>,
 ) -> Result<(engine::CompareOutput, db_drivers::TargetConnSpec, db_drivers::TargetConnSpec), String> {
-    let src_spec = db_drivers::resolve_conn_from_json(
-        &state.pg,
-        body.get("sourceConnection").unwrap_or(&Value::Null),
-    )
-    .await?;
+    let mut src_specs: Vec<db_drivers::TargetConnSpec> = Vec::new();
+    if let Some(arr) = body.get("sourceConnections").and_then(|v| v.as_array()) {
+        for item in arr {
+            if !item.is_null() {
+                src_specs.push(db_drivers::resolve_conn_from_json(&state.pg, item).await?);
+            }
+        }
+    }
+    if src_specs.is_empty() {
+        let src_val = body.get("sourceConnection").unwrap_or(&Value::Null);
+        if let Some(id_str) = src_val.get("id").and_then(|v| v.as_str()).filter(|s| s.contains(',')) {
+            for sid in id_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                src_specs.push(db_drivers::load_conn_spec_by_id(&state.pg, sid).await?);
+            }
+        } else {
+            src_specs.push(db_drivers::resolve_conn_from_json(&state.pg, src_val).await?);
+        }
+    }
+    let src_spec = src_specs[0].clone();
     let tgt_spec = db_drivers::resolve_conn_from_json(
         &state.pg,
         body.get("targetConnection").unwrap_or(&Value::Null),
@@ -487,8 +501,22 @@ async fn run_compare_internal(
         };
         (sc, sr, tc, tr)
     } else {
+        let src_fut = async {
+            if src_specs.len() == 1 {
+                db_drivers::execute_query_rows(&src_specs[0], &state.ssh, &q_src).await
+            } else {
+                let mut datasets = Vec::with_capacity(src_specs.len());
+                for spec in &src_specs {
+                    let res = db_drivers::execute_query_rows(spec, &state.ssh, &q_src)
+                        .await
+                        .map_err(|e| format!("[{}] {}", spec.database, e))?;
+                    datasets.push(res);
+                }
+                Ok(engine::merge_multi_source_rows(datasets, &pks))
+            }
+        };
         let (src_res, tgt_res) = tokio::join!(
-            db_drivers::execute_query_rows(&src_spec, &state.ssh, &q_src),
+            src_fut,
             db_drivers::execute_query_rows(&tgt_spec, &state.ssh, &q_tgt)
         );
         let (sc, sr) = src_res?;
