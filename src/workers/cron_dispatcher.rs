@@ -161,15 +161,64 @@ fn expand_cron_preset(raw: &str) -> String {
     }
 }
 
+fn map_unix_dow_to_quartz(val: &str) -> String {
+    match val {
+        "0" | "7" => "1".to_string(),
+        "1" => "2".to_string(),
+        "2" => "3".to_string(),
+        "3" => "4".to_string(),
+        "4" => "5".to_string(),
+        "5" => "6".to_string(),
+        "6" => "7".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Convert Spring Boot / Unix day-of-week numbering (0/7=SUN, 1=MON..6=SAT)
+/// to Quartz numbering used by the `cron` crate (1=SUN, 2=MON..7=SAT).
+pub(crate) fn normalize_cron_for_quartz(expr_6_or_7: &str) -> String {
+    let mut parts: Vec<String> = expr_6_or_7
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    if parts.len() == 6 {
+        parts.push("*".to_string());
+    }
+    if parts.len() == 7 {
+        let dow = &parts[5];
+        if dow != "*" && dow != "?" {
+            let mapped = dow
+                .split(',')
+                .map(|tok| {
+                    let (base, step_opt) = match tok.split_once('/') {
+                        Some((b, s)) => (b, Some(s)),
+                        None => (tok, None),
+                    };
+                    let mapped_base = if let Some((a, b)) = base.split_once('-') {
+                        let ma = map_unix_dow_to_quartz(a);
+                        let mb = map_unix_dow_to_quartz(b);
+                        format!("{ma}-{mb}")
+                    } else {
+                        map_unix_dow_to_quartz(base)
+                    };
+                    match step_opt {
+                        Some(s) => format!("{mapped_base}/{s}"),
+                        None => mapped_base,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            parts[5] = mapped;
+        }
+    }
+    parts.join(" ")
+}
+
 fn cron_matches_minute(expr_csv: &str, now_wib: chrono::DateTime<chrono::FixedOffset>) -> bool {
     let win_start = now_wib - chrono::Duration::seconds(59);
     for raw in expr_csv.split(|c: char| c == ';' || c == '\n') {
         let expanded = expand_cron_preset(raw);
-        let norm7 = if expanded.split_whitespace().count() == 6 {
-            format!("{expanded} *")
-        } else {
-            expanded
-        };
+        let norm7 = normalize_cron_for_quartz(&expanded);
         if let Ok(sched) = CronSchedule::from_str(&norm7) {
             if let Some(next) = sched.after(&win_start).next() {
                 if next <= now_wib {

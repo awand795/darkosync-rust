@@ -61,11 +61,7 @@ fn compute_next_run_wib(cron_raw: &str, active: bool) -> String {
         return "Paused".into();
     }
     let norm = normalize_6_cron(cron_raw);
-    let norm7 = if norm.split_whitespace().count() == 6 {
-        format!("{norm} *")
-    } else {
-        norm
-    };
+    let norm7 = crate::workers::cron_dispatcher::normalize_cron_for_quartz(&norm);
     let Ok(sched) = CronSchedule::from_str(&norm7) else {
         return "Invalid cron".into();
     };
@@ -108,7 +104,7 @@ pub(super) async fn list_optimize_schedules(State(state): State<AppState>) -> im
 
 pub(super) async fn create_optimize_schedule(State(state): State<AppState>, Json(mut body): Json<OptimizeScheduleDto>) -> impl IntoResponse {
     let norm = normalize_6_cron(&body.cron_expression);
-    let norm7 = format!("{norm} *");
+    let norm7 = crate::workers::cron_dispatcher::normalize_cron_for_quartz(&norm);
     if CronSchedule::from_str(&norm7).is_err() && CronSchedule::from_str(&norm).is_err() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid schedule/cron expression" }))).into_response();
     }
@@ -139,7 +135,7 @@ pub(super) async fn create_optimize_schedule(State(state): State<AppState>, Json
 
 pub(super) async fn update_optimize_schedule(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<OptimizeScheduleDto>) -> impl IntoResponse {
     let norm = normalize_6_cron(&body.cron_expression);
-    let norm7 = format!("{norm} *");
+    let norm7 = crate::workers::cron_dispatcher::normalize_cron_for_quartz(&norm);
     if CronSchedule::from_str(&norm7).is_err() && CronSchedule::from_str(&norm).is_err() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid cron expression" }))).into_response();
     }
